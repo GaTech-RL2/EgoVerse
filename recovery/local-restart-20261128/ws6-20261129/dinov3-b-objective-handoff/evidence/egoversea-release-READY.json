@@ -1,0 +1,61 @@
+{
+  "passed": true,
+  "normalizer_frozen": true,
+  "retarget_verified": true,
+  "manifests": {
+    "source": "d2c2e1ca66a34b6fa5bf7c1beb17127c53d056f243698b05c33cbea451850d70"
+  },
+  "normalizer_sha256": "a0b26f3f9b888afc5cde1daea433530cbcbe3890d328cdac49212a96ed3b55cb",
+  "recording_hz": 60,
+  "horizon_rows": 64,
+  "dino_offset_rows": 10,
+  "clean_view_audited": true,
+  "fk_reference_verified": true,
+  "visual_review_passed": true,
+  "acceptance_sha256": "8f6dec8e5f2adb121b8e848befb2bf5e57df27365a4d93cbb46903dfe4565807",
+  "scope": "Accepted EgoVerse-A source dataset and both MSC B/C independent smoke checks; formal training requires new user authorization",
+  "formal_training_authorized": false,
+  "training_release_ready": true,
+  "finalized_at": "2026-11-22T08:34:21.646075-05:00",
+  "smoke_acceptance": {
+    "B": {
+      "checkpoint": "/coc/flash7/cxin34/egoversea-multitask-release-20261121/smoke-workspace/runs/egoa-multitask-pre-B-MSCaug-s42-smoke/step_000200.pt",
+      "checkpoint_sha256": "9b99ef85b9183dac8cf880ad4e7ab3e7abfe65ff4a3f9fb5da50d2ea5dc81d25",
+      "step100_checkpoint": "/coc/flash7/cxin34/egoversea-multitask-release-20261121/smoke-workspace/runs/egoa-multitask-pre-B-MSCaug-s42-smoke/step_000100.pt",
+      "step100_sha256": "b6c451fc207f7c96cf29e9cf5c2f03dc7f134a3dd1b6d08f514eb426dfbd7cef",
+      "final_validation_loss": 4.662144700193314,
+      "components": {
+        "step": 200,
+        "full": true,
+        "rows": 113366,
+        "action": 3.0036464977131487,
+        "aux": 1.6584981816406739
+      },
+      "independent_report": "/coc/flash7/cxin34/egoversea-multitask-release-20261121/smoke-workspace/reports/egoa-multitask-pre-B-MSCaug-s42-independent-smoke-audit.json",
+      "independent_report_sha256": "4627fb8fabd1a45485a158c4f1b047a8a3918890aa8d9426f04152654f245269",
+      "proof_sha256": "23d168fdc8789ff314e00be084fa49d1a6b4092bdbdffd030d642e3fb7008f72",
+      "photometric_report_sha256": "46d07c97586a3f6d44fa1a8cba0d1fbb51c73eecdca6f69cadcc79ce9f133e5b",
+      "resume_audit_sha256": "121e37fc088b13c7b9a2751967d71b95ca6f12e0b2c9ff41b54d5753f7698592"
+    },
+    "C": {
+      "checkpoint": "/coc/flash7/cxin34/egoversea-multitask-release-20261121/smoke-workspace/runs/egoa-multitask-pre-C-MSCaug-s42-smoke/step_000200.pt",
+      "checkpoint_sha256": "7f10937610f7acbda937b8aeafa640347ade5b8d312805ef18ee0cedb7ce4047",
+      "step100_checkpoint": "/coc/flash7/cxin34/egoversea-multitask-release-20261121/smoke-workspace/runs/egoa-multitask-pre-C-MSCaug-s42-smoke/step_000100.pt",
+      "step100_sha256": "449934a2e7a02a7cdb4fefc09ba0831eccfa94aa8b456d176ecc252264fd973f",
+      "final_validation_loss": 2.958416890423352,
+      "components": {
+        "step": 200,
+        "full": true,
+        "rows": 113366,
+        "action": 2.9196539988155275,
+        "aux": 0.03876289347273733
+      },
+      "independent_report": "/coc/flash7/cxin34/egoversea-multitask-release-20261121/smoke-workspace/reports/egoa-multitask-pre-C-MSCaug-s42-independent-smoke-audit.json",
+      "independent_report_sha256": "da1784c0881b60e042d5c937c6edbf2ec40415e6284917163fb803b1bc978658",
+      "proof_sha256": "ee9762575396192ba6fa30dc43e4ba445b3f2740b27b0ad0fed3149dac9341db",
+      "photometric_report_sha256": "e75d625fcb2f45a5a86927432690fa219694cdd895bcb208428d6a6b0bb15c5f",
+      "resume_audit_sha256": "b4e427f448a98dcbf920c50b77d81c7394534586c1c166220b4bb7e159c2d79d"
+    }
+  },
+  "final_acceptance_sha256": "1c9fcb637786721df9c98df3f1e798dffa2f2ac7086a5fc428efd3dc4d5d8baf"
+}

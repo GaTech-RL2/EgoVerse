@@ -1,0 +1,51 @@
+{
+  "scope": "Recovered source reference; not a fresh hash audit of the unavailable Skynet training run",
+  "extractor_remote_backup": "rl2-ws12:/home/cxin34/Research-RL2/egoverse-warp-rby1-backup/shared_sources/5322a3b96b/dino_hdf5.py",
+  "files": [
+    {
+      "file": "code/extraction/dino_hdf5.py",
+      "source": "/Users/chendongxin/Research-RL2/warp/SEW-Geometric-Teleop/docs/ai/artifacts/egoverse-dino-provenance-20261129/dino_hdf5.py",
+      "sha256": "9c920a7586d2d71e76815fb347c81fbae03033eabd263a5f4aef8e41e6b36e40"
+    },
+    {
+      "file": "code/campaign/policy.py",
+      "source": "/Users/chendongxin/Research-RL2/warp/EgoVerse-local-recovery/campaign/policy.py",
+      "sha256": "7a0b4064fff99c092ab8a60f68ea133d524bae4bec6fd8e4b5f01951e3057782"
+    },
+    {
+      "file": "code/campaign/data.py",
+      "source": "/Users/chendongxin/Research-RL2/warp/EgoVerse-local-recovery/campaign/data.py",
+      "sha256": "d04309231b87248de3ab3b7d1d03ee1e0f19f306254220628d919f44d8633ff8"
+    },
+    {
+      "file": "code/campaign/objectives.py",
+      "source": "/Users/chendongxin/Research-RL2/warp/EgoVerse-local-recovery/campaign/objectives.py",
+      "sha256": "1abb6522236970a01ba74c5414a5670dc49279d47990fc5efcfc386e77120aa7"
+    },
+    {
+      "file": "code/egomimic/models/fm_policy.py",
+      "source": "/Users/chendongxin/Research-RL2/warp/EgoVerse-local-recovery/egomimic/models/fm_policy.py",
+      "sha256": "166efbf463429e40d956cffd0e33e30a7e20504f43dfbdceedebfce0bfbe51ff"
+    },
+    {
+      "file": "code/egomimic/models/denoising_policy.py",
+      "source": "/Users/chendongxin/Research-RL2/warp/EgoVerse-local-recovery/egomimic/models/denoising_policy.py",
+      "sha256": "7f375baf8e5e85c62ee8fc6213777ba0e0a5ad67c096ccf589dc1e4ec00e64bf"
+    },
+    {
+      "file": "code/configs/hd2-reference.yaml",
+      "source": "/Users/chendongxin/Research-RL2/warp/EgoVerse-local-recovery/configs/hd2-reference.yaml",
+      "sha256": "6eca04f3f2ddd778cae0e224472899f18e9d815ada13b6e8eebb0ca8e0980c9d"
+    },
+    {
+      "file": "evidence/egoversea-multitask-finish.py",
+      "source": "/Users/chendongxin/Research-RL2/warp/SEW-Geometric-Teleop/docs/ai/artifacts/cloth-new2-preprocess-20261121/reference/finish.py",
+      "sha256": "a11ffb18c65ef8d251acb2186ed2f89ff4f51661fbeac0fd883356dc244fac4d"
+    },
+    {
+      "file": "evidence/egoversea-release-READY.json",
+      "source": "/Users/chendongxin/Research-RL2/warp/SEW-Geometric-Teleop/docs/ai/artifacts/egoversea-release-20261122/READY.json",
+      "sha256": "2485a742d1c9b6eb88e8ed604ccfc55e45537886af9bc2411c01fcdcef67dcc6"
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+Received from Chuye on 2026-11-29 (zip egoverse-dinov3-b-objective-handoff, prepared by Chendong). Its code/campaign/{data,objectives,policy}.py and
+code/egomimic/models/{fm_policy,denoising_policy}.py are byte-identical to this branch (sha256 d04309231b, 1abb652223, 7a0b4064ff, 166efbf463,
+7f375baf8e), so only the extractor, the reference config, the README, provenance and evidence are kept here.
