@@ -1,0 +1,1115 @@
+From 5bf6ee50afb2a22a7a5db219d5bf6e995f0d573b Mon Sep 17 00:00:00 2001
+From: ZhangChuye <12110807@mail.sustech.edu.cn>
+Date: Sun, 29 Nov 2026 20:42:23 -0500
+Subject: [PATCH] aria_egoposer: fix1124-repro variant (CPF head, measured
+ wrists, base smoothing)
+
+Re-implements the Nov 24 retarget fixes and base smoothing that were lost
+with Skynet, from the records recovered on EgoVerse rby1_local_chendong.
+Every switch is opt-in; without them vrs_to_all.sh still reproduces the
+Sep 7 sample HDF5 bit-for-bit.
+
+- aria_vrs_reader.py --head cpf, run_aria_egoposer.py FIX_HEAD_HEIGHT,
+  write_bone_csv.py --wrist measured
+- build_hdf5_basefix.py (two-pass base smoothing), gate_basefix.py,
+  trim_pair_hdf5.py (paired trim, strict hand validity), merge_hdf5_shards.py
+- vrs_to_all.sh --fix1124, write_hdf5_metadata.py --variant_json,
+  render_four_panel.py --cam_lookat
+
+Validated on the 72 open-fridge takes of 2026-11-26: 72/72 ok, gate 72/72.
+See docs/ai/FIX1124_REPRO.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XGLJKDiaspJ9YYMrMSS573
+---
+ docs/ai/FIX1124_REPRO.md                      |  48 +++
+ .../aria_egoposer/aria_vrs_reader.py          |  43 ++-
+ .../aria_egoposer/build_hdf5_basefix.py       | 308 ++++++++++++++++++
+ .../aria_egoposer/gate_basefix.py             | 142 ++++++++
+ .../aria_egoposer/merge_hdf5_shards.py        |  44 +++
+ .../aria_egoposer/render_four_panel.py        |   4 +-
+ .../aria_egoposer/run_aria_egoposer.py        |   5 +-
+ .../aria_egoposer/trim_pair_hdf5.py           | 109 +++++++
+ .../xhand_teleop/aria_egoposer/vrs_to_all.sh  |  85 ++++-
+ .../aria_egoposer/write_bone_csv.py           |  40 ++-
+ .../aria_egoposer/write_hdf5_metadata.py      |   9 +
+ 11 files changed, 815 insertions(+), 22 deletions(-)
+ create mode 100644 docs/ai/FIX1124_REPRO.md
+ create mode 100644 projects/xhand_teleop/aria_egoposer/build_hdf5_basefix.py
+ create mode 100644 projects/xhand_teleop/aria_egoposer/gate_basefix.py
+ create mode 100644 projects/xhand_teleop/aria_egoposer/merge_hdf5_shards.py
+ create mode 100644 projects/xhand_teleop/aria_egoposer/trim_pair_hdf5.py
+
+diff --git a/docs/ai/FIX1124_REPRO.md b/docs/ai/FIX1124_REPRO.md
+new file mode 100644
+index 00000000..91110eb6
+--- /dev/null
++++ b/docs/ai/FIX1124_REPRO.md
+@@ -0,0 +1,48 @@
++# fix1124-repro: the Nov 24 retarget fixes and base smoothing, rebuilt
++
++Built 2026-11-29 on rl2-ws6 during the Skynet outage. The Skynet code for these fixes was lost, so each one was
++rebuilt from the records recovered on EgoVerse branch `rby1_local_chendong` (`recovery/snapshots/`). **This is a
++re-implementation. Never present its outputs as the Skynet fix1124/BS releases.** Base commit: `a3a4c81f` (the Sep 7
++pipeline).
++
++Every switch is opt-in. Without them, `vrs_to_all.sh` still reproduces the Sep 7 sample HDF5 bit-for-bit (checked on
++`04_sample/pick_place_only_33`).
++
++## Run it
++
++```bash
++bash projects/xhand_teleop/aria_egoposer/vrs_to_all.sh <VRS_DIR> <NEW_OUT_DIR> --firm --fix1124 [--bs_shards 8]
++# FIX_HEAD_HEIGHT=1.60 by default; set it to the collector's head height if known
++```
++
++Output per group: `<group>.hdf5` (fixes, no base smoothing), `<group>_bs.hdf5` (+ base smoothing), the `_firm`
++versions, `gate_basefix_<group>.json`, `trim_report_<group>.json`, `variant_fix1124repro.json`, and
++`logs/basefix-checks_<group>.jsonl`.
++
++## What each fix is, and how faithful it is
++
++| Fix | Switch | Fidelity | Source record |
++|---|---|---|---|
++| CPF head: `head_p = p_dev + R_dev t_device_cpf`, `head_R = R_dev R_device_cpf F` (F maps CPF to forward-left-up); no RGB-upright adapter | `aria_vrs_reader.py --head cpf` (env `ARIA_HEAD`) | exact | `cart-drawer-nola-fix-bs-20261125/drawer_extract.py` asserts it |
++| Measured wrists: CSV wrist bones 19/45 = landmark 5, fingers unshifted | `write_bone_csv.py --wrist measured` (env `ARIA_WRIST`) | exact | `drawer_retarget.py` asserts bones 19/45 equal landmark 5; `gen1-fix-proposal.md` |
++| Fixed head height | `run_aria_egoposer.py`, env `FIX_HEAD_HEIGHT` | exact | `drawer_retarget.py` |
++| Base heading = head heading, zero-phase low-pass at 0.5 Hz | `build_hdf5_basefix.py` | exact rule; the filter (2nd-order Butterworth, filtfilt) is an approximation | `drawer_qc_v2.py` re-derives it to < 1e-5 rad |
++| Base position ("fix_straight"): base under an upright torso; cross-path at 0.25 Hz, along-path at 0.5 Hz, standing blend 0.05–0.20 m | `build_hdf5_basefix.py` | **reconstructed design**: only the parameters survived | `bs-pdf-reference-audit.json` |
++| Two-pass build: pass 1 = the normal solve; pass 2 re-solves torso, arms and head with the base overridden | `build_hdf5_basefix.py` | exact structure | `bs-pdf-reference-audit.json`, `replay_bs7_instrument.py` |
++| Base-smoothing gate: world hand drift p99.9 ≤ 1 cm and max ≤ 2 cm; fingers unchanged; FK residual > 20 mm on ≤ 10 frames; base steps > 30 mm on ≤ 10 frames | `gate_basefix.py` | Nov criteria | `bs-pdf-reference-audit.json`, `drawer_qc_v2.py` |
++| Strict hand validity: each demo ends at its first frame with a hand untracked (no bridging) | `trim_pair_hdf5.py --strict` | Nov rule | `gen1-fix-proposal.md`, `drawer_extract.py` |
++
++Not included: the arm fix (limit-aware arm re-solve, `*_bsaf` releases, lost with Skynet) and the Oct 24
++`ARIA_HANDS=mps` switch (new collections are on-device only).
++
++## Results on the 72 open-fridge takes of 2026-11-26 (glasses 1M0YDC5H8M0282, on-device, no MPS)
++
++- 72/72 takes ok. Base-smoothing gate 72/72 pass; worst hand drift 3.45 mm at p99.9 (take 52).
++- CPF on these glasses: |t_device_cpf| = 68.6 mm, rotated 2.83° from the Sep 7 head frame.
++- Measured-wrist shift against EgoPoser's predicted wrists: 24 mm left and 43 mm right on take 1.
++- Base path: median −19% against Sep 7 (−24% to −12%). The base now turns with the head: median maximum heading
++  change 34°, up to 49°, which the torso absorbs.
++- Arm joint within 1° of a limit: 2.4% of frames (Sep 7: 5.1%).
++- Strict validity cut 4–23 frames from 16 takes.
++- Run time on ws6 (RTX 3090, 16 threads): 27 min for all 72 takes.
++- Comparison page with videos: https://claude.ai/artifact/WzR5ar6LfxWDLbDq7Aeet1 (private).
+diff --git a/projects/xhand_teleop/aria_egoposer/aria_vrs_reader.py b/projects/xhand_teleop/aria_egoposer/aria_vrs_reader.py
+index b0007aed..277900fc 100644
+--- a/projects/xhand_teleop/aria_egoposer/aria_vrs_reader.py
++++ b/projects/xhand_teleop/aria_egoposer/aria_vrs_reader.py
+@@ -34,6 +34,18 @@ CAM2HEAD = np.array([
+ N_LM = 21
+ HT, VIO = StreamId("371-1"), StreamId("371-3")
+ 
++# fix1124-repro (2026-11-29): CPF head. Re-implemented from the recovered spec
++# (EgoVerse recovery/snapshots/egoa-target-retarget-fix-20261124/gen1-fix-proposal.md and the
++# assertions in cart-drawer-nola-fix-bs-20261125/drawer_extract.py); NOT the Skynet code.
++#   head_p = p_world_device + R_world_device @ t_device_cpf
++#   head_R = R_world_device @ R_device_cpf @ F_FLU_FROM_CPF
++# CPF axes are (X left, Y up, Z forward); the columns of F are the FLU head axes in CPF coords.
++# The old RGB-upright adapter (CAM2HEAD) is NOT applied in this mode.
++F_FLU_FROM_CPF = np.array([[0.0, 1.0, 0.0],
++                           [0.0, 0.0, 1.0],
++                           [1.0, 0.0, 0.0]])
++HEAD_MODES = ("rgb_upright", "cpf")    # rgb_upright = Sep 7 behaviour (default)
++
+ 
+ def _rgb_cam_R(dp):
+     """R_device_camera-rgb (3x3) from the VRS device calibration."""
+@@ -43,7 +55,15 @@ def _rgb_cam_R(dp):
+     return np.asarray(T.rotation().to_matrix()).reshape(3, 3)
+ 
+ 
+-def parse_vrs(vrs_path, fps=60.0):
++def _device_cpf(dp):
++    """Factory T_device_cpf from the VRS device calibration -> (R 3x3, t 3)."""
++    T = dp.get_device_calibration().get_transform_device_cpf()
++    return np.asarray(T.rotation().to_matrix()).reshape(3, 3), np.asarray(T.translation()).ravel()
++
++
++def parse_vrs(vrs_path, fps=60.0, head="rgb_upright"):
++    if head not in HEAD_MODES:
++        raise ValueError(f"head must be one of {HEAD_MODES}, got {head!r}")
+     dp = data_provider.create_vrs_data_provider(str(vrs_path))
+     R_dev_rgb = _rgb_cam_R(dp)
+     R_dev_head = R_dev_rgb @ CAM2HEAD.T
+@@ -95,11 +115,19 @@ def parse_vrs(vrs_path, fps=60.0):
+ 
+     p_dev_g = np.column_stack([np.interp(grid, t_dev, p_dev[:, i]) for i in range(3)])
+     R_world_dev_g = slerp_dev(grid).as_matrix()
+-    head_R = R_world_dev_g @ R_dev_head
+-    head_p = p_dev_g
++    if head == "cpf":
++        R_dc, t_dc = _device_cpf(dp)
++        head_R = R_world_dev_g @ R_dc @ F_FLU_FROM_CPF
++        head_p = p_dev_g + np.einsum("nij,j->ni", R_world_dev_g, t_dc)
++    else:
++        head_R = R_world_dev_g @ R_dev_head
++        head_p = p_dev_g
+ 
+     out = dict(fps=float(fps), ts=grid, head_R=head_R, head_p=head_p, gravity=grav,
+                n=n, vrs=str(vrs_path))
++    if head == "cpf":      # extra keys only in the new mode, so the Sep 7 npz stays unchanged
++        T_dc = np.eye(4); T_dc[:3, :3] = R_dc; T_dc[:3, 3] = t_dc
++        out.update(dev_p=p_dev_g, dev_R=R_world_dev_g, T_device_cpf=T_dc, head_mode="cpf")
+ 
+     for side in ("left", "right"):
+         s = L[side]
+@@ -146,11 +174,16 @@ def main():
+     ap.add_argument("--vrs", required=True)
+     ap.add_argument("--fps", type=float, default=60.0)
+     ap.add_argument("--out", required=True)
++    ap.add_argument("--head", choices=HEAD_MODES, default=os.environ.get("ARIA_HEAD", "rgb_upright"),
++                    help="head frame: rgb_upright (Sep 7) or cpf (fix1124-repro); env ARIA_HEAD")
+     args = ap.parse_args()
+-    d = parse_vrs(args.vrs, fps=args.fps)
++    d = parse_vrs(args.vrs, fps=args.fps, head=args.head)
+     np.savez_compressed(args.out, **{k: v for k, v in d.items() if k != "vrs"})
+     hp = d["head_p"]
+-    print(f"saved {args.out}  n={d['n']} @ {d['fps']}Hz  gravity={d['gravity']}")
++    print(f"saved {args.out}  n={d['n']} @ {d['fps']}Hz  gravity={d['gravity']}  head={args.head}")
++    if args.head == "cpf":
++        t = d["T_device_cpf"][:3, 3]
++        print(f"  T_device_cpf t={np.round(t * 1000, 1)} mm (|t|={np.linalg.norm(t) * 1000:.1f} mm)")
+     print(f"  head z {hp[:,2].min():.2f}..{hp[:,2].max():.2f}  walked {np.linalg.norm(hp[-1,:2]-hp[0,:2]):.2f}m")
+     for side in ("left", "right"):
+         v = d[f"{side}_valid"]; wz = d[f"{side}_wrist_p"][:, 2]
+diff --git a/projects/xhand_teleop/aria_egoposer/build_hdf5_basefix.py b/projects/xhand_teleop/aria_egoposer/build_hdf5_basefix.py
+new file mode 100644
+index 00000000..3999644e
+--- /dev/null
++++ b/projects/xhand_teleop/aria_egoposer/build_hdf5_basefix.py
+@@ -0,0 +1,308 @@
++"""Stage D-BS (env rby1): two-pass HDF5 builder with base smoothing -- fix1124-repro (2026-11-29).
++
++RE-IMPLEMENTATION from recovered records. This is NOT the Skynet `base_fix_1124` code (lost with Skynet;
++the reference PDF `Base_Smoothing.pdf` was not recovered either). Sources (EgoVerse rby1_local_chendong):
++  * recovery/snapshots/cart-drawer-nola-fix-bs-20261125/bs-pdf-reference-audit.json
++        algorithm "fix_straight S", heading_hz 0.5, cross_path_hz 0.25, along_path_hz 0.5,
++        standing_blend_m [0.05, 0.2], hand gate p99.9 1 cm / max 2 cm, two-pass builder.
++  * recovery/snapshots/cart-drawer-nola-fix-bs-20261125/drawer_qc_v2.py re-derives the BS heading from the
++    inputs and asserts max error < 1e-5 rad, i.e. it pins down the heading rule exactly:
++        yaw = pass-1 robot_base_pose yaw, ys = SMPL shoulder-line yaw, yh = stage-A head yaw (FLU x axis)
++        off = circmean(wrap(yaw - ys))            (asserts RMS(wrap(yaw - ys - off)) < 0.5 deg)
++        yn  = zp(unwrap(yaw + wrap(yh + off - yaw)), 0.5 Hz);   BS robot_base_pose yaw = yn - yn[0]
++    i.e. the base heading follows the measured HEAD heading, low-passed without lag, instead of the shoulders.
++  * zp = zero-phase low-pass; the exact filter was not recovered. Here: 2nd-order Butterworth + filtfilt
++    (the same approximation as recovery/snapshots/chuye-fridge-yaw-20261128).
++
++Base POSITION ("fix_straight") -- no description survived beyond the parameter names; this design is ours:
++    p_str = ground projection of  p_upper - Rz(yaw_bs) @ p_torso4_upper_zero
++            (the base sits under an UPRIGHT ("straight") robot torso at the smoothed heading, so leaning or
++             twisting the upper body no longer drags the base around; Sep 7 uses the full R_upper here)
++    p_c = zp(p_str, cross_path_hz), p_a = zp(p_str, along_path_hz), t = unit tangent of p_c
++    D   = |p_c[k+30] - p_c[k-30]|   (displacement over a centred 1 s window)
++    w   = clip((D - 0.05) / (0.20 - 0.05), 0, 1)        standing (w=0) -> walking (w=1)
++    p_bs = p_c + w * t * ((p_a - p_c) . t)             walking keeps along-path detail up to 0.5 Hz,
++                                                        cross-path (sway) is held at 0.25 Hz
++Pass 2 re-solves torso / arms / head with the SAME RBY1WithXHandSEWSolver and settings as
++build_training_hdf5.py, with only the base pose overridden per frame (the solver's world frame is fixed by
++the first upper-body pose, not by the base, so nothing else moves). The functional retargeting passes the
++torso IK error to the arms, so the hands keep tracking the human; gate_basefix.py checks that.
++
++usage (same CLI as build_training_hdf5.py, plus):
++  --fix_out PATH   also write the pass-1 episodes (identical to build_training_hdf5.py --no_firm)
++  --shard I N      only process tags k with k % N == I (demo keys stay demo_<k>; merge with merge_hdf5_shards.py)
++  env BASEFIX_LOG  append one JSON line of diagnostics per tag
++"""
++import argparse
++import dataclasses
++import json
++import os
++import sys
++import time
++
++import numpy as np
++import h5py
++import mujoco
++from scipy.signal import butter, filtfilt
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, HERE)
++import build_training_hdf5 as BT  # noqa: E402  (sets up REPO on sys.path, shares load_rgb / A)
++from build_training_hdf5 import (  # noqa: E402
++    conv, process_single_csv, _get_xml_path, RobomimicHDF5Writer, RBY1WithXHandMuJoCoController,
++    RBY1WithXHandSEWSolver)
++from projects.rby1_teleop import geometric_kinematics_rby1 as geo_kin_rby1  # noqa: E402
++
++FS = 60.0
++BS_VERSION = "fix1124-repro fix_straight-S 2026-11-29 (re-implementation, not Skynet base_fix_1124)"
++
++
++def wrap(a):
++    return (np.asarray(a) + np.pi) % (2 * np.pi) - np.pi
++
++
++def zp(x, hz, fs=FS, order=2):
++    """Zero-phase low-pass (Butterworth + filtfilt) along axis 0."""
++    b, a = butter(order, hz / (fs / 2.0))
++    return filtfilt(b, a, np.asarray(x, float), axis=0)
++
++
++def rz(yaw):
++    c, s = np.cos(yaw), np.sin(yaw)
++    R = np.zeros((len(yaw), 3, 3))
++    R[:, 0, 0], R[:, 0, 1], R[:, 1, 0], R[:, 1, 1], R[:, 2, 2] = c, -s, s, c, 1.0
++    return R
++
++
++def shoulder_yaw(P):
++    """SMPL shoulder-line yaw, exactly as drawer_qc_v2.py: y = L_sh - R_sh, t = mid_sh - spine2, x = (-t) x y."""
++    yv = P[:, 16] - P[:, 17]; yv /= np.linalg.norm(yv, axis=1, keepdims=True)
++    tv = (P[:, 16] + P[:, 17]) / 2 - P[:, 6]
++    xv = np.cross(-tv, yv); xv /= np.linalg.norm(xv, axis=1, keepdims=True)
++    rb = np.stack([xv, yv, np.cross(xv, yv)], axis=2)
++    u, _, vt = np.linalg.svd(rb); rb = u @ vt
++    return np.arctan2(rb[:, 1, 0], rb[:, 0, 0])
++
++
++def bs_heading(yaw_rel, P, head_R, heading_hz):
++    """BS heading in the pass-1 robot_base_pose frame (drawer_qc_v2.py formula). Returns (yn, off, rms_deg)."""
++    ys = shoulder_yaw(P)
++    yh = np.arctan2(head_R[:, 1, 0], head_R[:, 0, 0])
++    d = wrap(yaw_rel - ys)
++    off = float(np.arctan2(np.sin(d).mean(), np.cos(d).mean()))
++    rms = float(np.degrees(np.sqrt(np.mean(wrap(d - off) ** 2))))
++    yn = zp(np.unwrap(yaw_rel + wrap(yh + off - yaw_rel)), heading_hz)
++    return yn, off, rms
++
++
++def bs_position(p_upper, yaw_bs, p_off, cross_hz, along_hz, blend, half_win=30):
++    """'fix_straight' base XY (see module docstring). p_upper (n,3) world, yaw_bs (n,) world."""
++    p_str = p_upper - np.einsum("nij,j->ni", rz(yaw_bs), p_off)
++    xy = p_str[:, :2]
++    p_c, p_a = zp(xy, cross_hz), zp(xy, along_hz)
++    v = np.gradient(p_c, axis=0)
++    sp = np.linalg.norm(v, axis=1, keepdims=True)
++    t = np.where(sp > 1e-9, v / np.maximum(sp, 1e-12), np.array([[1.0, 0.0]]))
++    n = len(xy); k = np.arange(n)
++    D = np.linalg.norm(p_c[np.minimum(k + half_win, n - 1)] - p_c[np.maximum(k - half_win, 0)], axis=1)
++    w = np.clip((D - blend[0]) / (blend[1] - blend[0]), 0.0, 1.0)
++    p_bs = p_c + w[:, None] * t * np.sum((p_a - p_c) * t, axis=1, keepdims=True)
++    out = np.zeros((n, 3)); out[:, :2] = p_bs
++    return out, w
++
++
++class BaseHook:
++    """Instance-level wrappers on ik_solver.solve / ik_solver._solve_base_motion.
++    record: per solve() call keep the (R_upper, p_upper) given to _solve_base_motion and the base it returned.
++    override: _solve_base_motion returns the BS base of the row this solve() call maps to."""
++
++    def __init__(self, solver):
++        self.s = solver
++        self.orig_solve, self.orig_sbm = solver.solve, solver._solve_base_motion
++        solver.solve, solver._solve_base_motion = self._solve, self._sbm
++        self.mode = "off"
++
++    def start(self, mode, call_to_row=None, R_bs=None, p_bs=None):
++        self.mode, self.k, self.calls, self.cur = mode, 0, [], None
++        self.call_to_row, self.R_bs, self.p_bs = call_to_row, R_bs, p_bs
++
++    def _sbm(self, R_upper, p_upper):
++        if self.mode == "override":
++            r = self.call_to_row[min(self.k, len(self.call_to_row) - 1)]
++            return self.R_bs[r].copy(), self.p_bs[r].copy()
++        R, p = self.orig_sbm(R_upper, p_upper)
++        if self.mode == "record":
++            self.cur = (np.array(R_upper, float), np.array(p_upper, float), np.array(R, float), np.array(p, float))
++        return R, p
++
++    def _solve(self, action, q_current_right=None, q_current_left=None):
++        self.cur = None
++        res = self.orig_solve(action, q_current_right=q_current_right, q_current_left=q_current_left)
++        if self.mode == "record":
++            produced = res["q_goal_right"] is not None or res["q_goal_left"] is not None
++            self.calls.append((self.cur, produced))
++        self.k += 1
++        return res
++
++
++def write_demo(writer, out, demo_key, tag, ep, res, csv, csv_freq, extra_attrs):
++    """Same post-processing as build_training_hdf5.main (RGB, aria_ts, robot_base_pose, attrs)."""
++    n = int(ep.num_samples)
++    gf = np.clip(np.round(np.asarray(ep.robot_ts) * csv_freq).astype(int), 0, None)
++    imgs = BT.load_rgb(tag, res)
++    if imgs is None:
++        print(f"  {tag}: WARNING no RGB npz -> black image")
++        aria_img = np.zeros((n, res, res, 3), np.uint8)
++    else:
++        aria_img = imgs[np.clip(gf, 0, len(imgs) - 1)]
++    ap = os.path.join(BT.A, f"{tag}_aria60.npz")
++    if os.path.exists(ap):
++        ts_us = np.load(ap)["ts"]
++        aria_ts = (ts_us[np.clip(gf, 0, len(ts_us) - 1)] * 1000.0).astype(np.float64)
++    else:
++        aria_ts = np.zeros(n, np.float64)
++    ep = dataclasses.replace(ep, aria_image=aria_img, aria_ts=aria_ts)
++    writer.write_episode(demo_key, ep, out)
++    dxy = np.stack([np.asarray(ep.delta_x), np.asarray(ep.delta_y)], 1)
++    base_xy = np.cumsum(dxy, axis=0); base_yaw = np.cumsum(np.asarray(ep.delta_yaw))
++    base_pose = np.column_stack([base_xy, base_yaw]).astype(np.float32)
++    with h5py.File(out, "a") as f:
++        d = f["data"][demo_key]
++        d["obs"].create_dataset("robot_base_pose", data=base_pose)
++        d.attrs["source_tag"] = tag
++        d.attrs["firm_grasp"] = False
++        d.attrs["source_csv"] = os.path.basename(csv)
++        d.attrs["base_path_m"] = float(np.sum(np.hypot(np.diff(base_xy[:, 0]), np.diff(base_xy[:, 1]))))
++        for k, v in extra_attrs.items():
++            d.attrs[k] = v
++    return base_pose
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--tags", nargs="+", required=True)
++    ap.add_argument("--res", type=int, default=224)
++    ap.add_argument("--csv_freq", type=float, default=60.0)
++    ap.add_argument("--no_firm", action="store_true", help="accepted for CLI parity; BS always uses _human.csv")
++    ap.add_argument("--collision_avoidance", action="store_true")
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--fix_out", default=None, help="also write the pass-1 (no-BS) episodes here")
++    ap.add_argument("--shard", nargs=2, type=int, default=(0, 1), metavar=("I", "N"))
++    ap.add_argument("--heading_hz", type=float, default=0.5)
++    ap.add_argument("--cross_path_hz", type=float, default=0.25)
++    ap.add_argument("--along_path_hz", type=float, default=0.5)
++    ap.add_argument("--standing_blend_m", nargs=2, type=float, default=(0.05, 0.20))
++    ap.add_argument("--max_heading_rms_deg", type=float, default=0.5, help="drawer_qc_v2 assertion")
++    args = ap.parse_args()
++
++    conv.CSV_READING_FREQUENCY = args.csv_freq
++    for p in (args.out, args.fix_out):
++        if p and os.path.exists(p):
++            os.remove(p)
++    xml = _get_xml_path()
++    model = mujoco.MjModel.from_xml_path(xml.as_posix())
++    data_mj = mujoco.MjData(model); model.opt.timestep = 0.005
++    controller = RBY1WithXHandMuJoCoController(model, data_mj, debug=False)
++    controller.setup_mocap_body("base_mocap_mover")
++    mb_cfg = os.path.join(BT.REPO, "projects/rby1_teleop/config/mobile_base_config_no_limit.yaml")
++    ik_solver = RBY1WithXHandSEWSolver(
++        debug=False, enable_collision_avoidance=args.collision_avoidance, retargeting_mode="tcp",
++        enable_functional_offset=True, base_alignement_mode="manual",
++        mobile_base=True, mobile_base_config_path=mb_cfg)
++    assert ik_solver.mobile_base and not ik_solver.mobile_base_spring_damper, \
++        "BS override needs mobile_base=True and the spring-damper OFF (mobile_base_config_no_limit.yaml)"
++    tp = geo_kin_rby1.get_robot_Torso_from_q(np.zeros(6), ik_solver.torso_transforms)
++    p_off = np.asarray(tp["p_upper"] - tp["p_torso"], float)   # p_torso4_upper_zero, as _solve_base_motion
++    renderer = mujoco.Renderer(model, height=conv.VIDEO_HEIGHT, width=conv.VIDEO_WIDTH)
++    writer = RobomimicHDF5Writer()
++    hook = BaseHook(ik_solver)
++    log_path = os.environ.get("BASEFIX_LOG")
++    params = dict(heading_hz=args.heading_hz, cross_path_hz=args.cross_path_hz,
++                  along_path_hz=args.along_path_hz, standing_blend_m=list(args.standing_blend_m))
++
++    I, N = args.shard
++    for k, tag in enumerate(args.tags):
++        if k % N != I:
++            continue
++        csv = os.path.join(BT.A, f"{tag}_human.csv")
++        if not os.path.exists(csv):
++            print(f"[{tag}] no {csv}, skip"); continue
++        demo_key = f"demo_{k}"
++        print(f"\n[{k}] {tag} -> {demo_key}  (two-pass BS)"); t0 = time.time()
++        kw = dict(video_writer=None, use_filter=True, use_black_aria_image=False, enable_base_motion=True)
++
++        # ---- pass 1: standard retarget, record upper body + base per solve() call ----
++        hook.start("record")
++        ep1 = process_single_csv(csv, model, data_mj, controller, ik_solver, renderer, **kw)
++        if ep1 is None:
++            print(f"  {tag}: no valid data"); continue
++        n = int(ep1.num_samples)
++        rows = [c for c, (cur, prod) in enumerate(hook.calls) if prod]
++        assert len(rows) == n and all(hook.calls[c][0] is not None for c in rows), (len(rows), n)
++        call_to_row, r = [], 0
++        for c, (_, prod) in enumerate(hook.calls):
++            call_to_row.append(min(r, n - 1))
++            r += int(prod)
++        Rup = np.stack([hook.calls[c][0][0] for c in rows]); pup = np.stack([hook.calls[c][0][1] for c in rows])
++        Rb1 = np.stack([hook.calls[c][0][2] for c in rows])
++        yaw_w1 = np.arctan2(Rb1[:, 1, 0], Rb1[:, 0, 0])
++        yaw_rel1 = np.cumsum(np.asarray(ep1.delta_yaw, float))          # = robot_base_pose yaw (pass 1)
++        chk = float(np.abs(wrap(yaw_rel1 - (yaw_w1 - yaw_w1[0]))).max())
++        assert chk < 1e-4, f"pass-1 base yaw bookkeeping mismatch {chk}"
++
++        gf = np.clip(np.round(np.asarray(ep1.robot_ts) * args.csv_freq).astype(int), 0, None)
++        smpl = np.load(os.path.join(BT.A, f"{tag}_smpl.npz")); aria = np.load(os.path.join(BT.A, f"{tag}_aria60.npz"))
++        P = smpl["positions"][np.clip(gf, 0, len(smpl["positions"]) - 1)].astype(float)
++        HR = aria["head_R"][np.clip(gf, 0, len(aria["head_R"]) - 1)].astype(float)
++        yn, off, rms = bs_heading(yaw_rel1, P, HR, args.heading_hz)
++        if rms >= args.max_heading_rms_deg:
++            print(f"  {tag}: FAIL pass-1 base yaw vs SMPL shoulder yaw RMS {rms:.3f} deg >= {args.max_heading_rms_deg}")
++            if log_path:
++                with open(log_path, "a") as f:
++                    f.write(json.dumps(dict(tag=tag, passed=False, reason="heading_offset_rms", rms_deg=rms)) + "\n")
++            continue
++        yaw_bs_w = yn + yaw_w1[0]
++        p_bs, w = bs_position(pup, yaw_bs_w, p_off, args.cross_path_hz, args.along_path_hz, args.standing_blend_m)
++        R_bs = rz(yaw_bs_w)
++
++        if args.fix_out:
++            write_demo(writer, args.fix_out, demo_key, tag, ep1, args.res, csv, args.csv_freq,
++                       dict(base_smoothing="none (pass 1)", base_yaw0_world_rad=float(yaw_w1[0])))
++        # ---- pass 2: same solver, base overridden ----
++        hook.start("override", call_to_row=call_to_row, R_bs=R_bs, p_bs=p_bs)
++        ep2 = process_single_csv(csv, model, data_mj, controller, ik_solver, renderer, **kw)
++        hook.start("off")
++        assert ep2 is not None and int(ep2.num_samples) == n, "pass 2 changed the frame count"
++        np.testing.assert_array_equal(np.asarray(ep1.robot_ts), np.asarray(ep2.robot_ts))
++        bp2 = write_demo(writer, args.out, demo_key, tag, ep2, args.res, csv, args.csv_freq,
++                         dict(base_smoothing=BS_VERSION, base_smoothing_params=json.dumps(params),
++                              bs_heading_offset_rad=off, bs_heading_offset_rms_deg=rms,
++                              base_yaw0_world_rad=float(yaw_bs_w[0])))
++        heading_err = float(np.abs(wrap(bp2[:, 2] - (yn - yn[0]))).max())
++        p1 = np.cumsum(np.stack([np.asarray(ep1.delta_x), np.asarray(ep1.delta_y)], 1), axis=0)
++        st1 = np.linalg.norm(np.diff(p1, axis=0), axis=1); st2 = np.linalg.norm(np.diff(bp2[:, :2], axis=0), axis=1)
++        diag = dict(tag=tag, demo=demo_key, passed=True, rows=n, version=BS_VERSION, params=params,
++                    heading_offset_deg=float(np.degrees(off)), heading_offset_rms_deg=rms,
++                    heading_reconstruction_max_rad=heading_err,
++                    yaw_change_max_deg=float(np.degrees(np.abs(wrap(yaw_bs_w - yaw_w1)).max())),
++                    base_path_m=[float(st1.sum()), float(st2.sum())],
++                    base_step_max_mm=[float(st1.max() * 1000), float(st2.max() * 1000)],
++                    walking_frac=float((w > 0.5).mean()), seconds=round(time.time() - t0, 1))
++        print("  " + json.dumps({k2: diag[k2] for k2 in ("heading_offset_rms_deg", "heading_reconstruction_max_rad",
++                                                          "yaw_change_max_deg", "base_path_m", "base_step_max_mm",
++                                                          "walking_frac", "seconds")}))
++        if log_path:
++            with open(log_path, "a") as f:
++                f.write(json.dumps(diag) + "\n")
++    renderer.close()
++    for p in (args.out, args.fix_out):
++        if p and os.path.exists(p):
++            with h5py.File(p, "a") as f:
++                f["data"].attrs["pipeline"] = "aria->egoposer->sew (fix1124-repro: cpf head, measured wrist)" + \
++                    (" + base smoothing" if p == args.out else "")
++                f["data"].attrs["image_obs"] = f"aria_egocentric_rgb_{args.res}"
++    print("\n=== wrote", args.out, "" if not args.fix_out else f"and {args.fix_out}", "===")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/projects/xhand_teleop/aria_egoposer/gate_basefix.py b/projects/xhand_teleop/aria_egoposer/gate_basefix.py
+new file mode 100644
+index 00000000..907b2687
+--- /dev/null
++++ b/projects/xhand_teleop/aria_egoposer/gate_basefix.py
+@@ -0,0 +1,142 @@
++"""Base-smoothing gate (env rby1) -- fix1124-repro (2026-11-29).
++
++Compares a pass-1 HDF5 (no BS) with its base-smoothed twin from build_hdf5_basefix.py. Re-implements the
++recovered criteria; the Skynet gate_basefix.py itself was lost:
++  * bs-pdf-reference-audit.json: hand gate on the WORLD end-effector displacement, p99.9 <= 1 cm and
++    max <= 2 cm, per hand (BS may move the base, not the hands).
++  * drawer_retarget.py: identical obs/aria_ts and obs/aria_image, finite joint/action/EEF arrays.
++  * gate audit fields seen in the Nov reports: state_hand_{left,right}_qpos max_abs (fingers unchanged).
++  * drawer_qc_v2.py (frame-correct FK audit, run on BOTH files): FK of the final (filtered) joints vs the
++    stored EEF, after removing the constant frame offset, > 20 mm on at most 10 frames per hand; base steps
++    > 30 mm on at most 10 frames.
++usage: python gate_basefix.py fix.hdf5 bs.hdf5 out.json [--skip_fk]
++Exit code 0 always; read "fails" in out.json (empty = pass).
++"""
++import argparse
++import json
++import os
++import sys
++
++import numpy as np
++import h5py
++import mujoco
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, HERE)
++import build_training_hdf5 as BT  # noqa: E402,F401  (REPO on sys.path)
++from build_training_hdf5 import _get_xml_path, RBY1WithXHandMuJoCoController  # noqa: E402
++
++HAND_P999_M, HAND_MAX_M = 0.010, 0.020
++FK_RES_M, FK_MAX_FRAMES = 0.020, 10
++BASE_STEP_M, BASE_MAX_FRAMES = 0.030, 10
++
++
++def rz(y):
++    c, s = np.cos(y), np.sin(y)
++    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
++
++
++class FK:
++    def __init__(self):
++        self.model = mujoco.MjModel.from_xml_path(_get_xml_path().as_posix())
++        self.data = mujoco.MjData(self.model)
++        self.ctl = RBY1WithXHandMuJoCoController(self.model, self.data, debug=False)
++        self.ctl.setup_mocap_body("base_mocap_mover")
++        self.ids = {s: mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"{s}_eef") for s in ("right", "left")}
++
++    def eef_in_base(self, q26):
++        """EEF positions in the base frame for robot0_joint_pos rows [base4, torso6, R7, L7, head2]."""
++        out = {s: np.zeros((len(q26), 3)) for s in self.ids}
++        self.ctl.update_mocap_body(np.zeros(3), np.eye(3))
++        for i, q in enumerate(np.asarray(q26, float)):
++            self.ctl.set_joint_goals(dict(q_goal_torso=q[4:10], q_goal_right=q[10:17], q_goal_left=q[17:24],
++                                          q_goal_head=q[24:26]))
++            self.ctl.update_kinematic()
++            for s, bid in self.ids.items():
++                out[s][i] = self.data.xpos[bid]
++        return out
++
++
++def fk_audit(fk, g):
++    """drawer_qc_v2-style residual of stored world EEF vs FK(final joints) placed by robot_base_pose."""
++    q = g["obs/robot0_joint_pos"][:]; bp = g["obs/robot_base_pose"][:].astype(float)
++    yaw0 = float(g.attrs.get("base_yaw0_world_rad", 0.0)); R0 = rz(yaw0)
++    eb = fk.eef_in_base(q); stats = {}
++    for s in ("right", "left"):
++        loc = np.stack([R0 @ (rz(z[2]) @ e + np.r_[z[0], z[1], 0.0]) for z, e in zip(bp, eb[s])])
++        er = g[f"obs/eef_{s}_proprio"][:].reshape(-1, 4, 4)[:, :3, 3].astype(float)
++        dd = er - loc; res = np.linalg.norm(dd - np.median(dd, 0), axis=1)
++        stats[s] = dict(frames_gt20mm=int((res > FK_RES_M).sum()), p99_mm=float(np.quantile(res, .99) * 1000),
++                        max_mm=float(res.max() * 1000))
++    return stats
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("fix"); ap.add_argument("bs"); ap.add_argument("out")
++    ap.add_argument("--skip_fk", action="store_true")
++    args = ap.parse_args()
++    fk = None if args.skip_fk else FK()
++    fails, demos = [], {}
++    with h5py.File(args.fix, "r") as ff, h5py.File(args.bs, "r") as fb:
++        keys = sorted(ff["data"].keys(), key=lambda s: int(s.split("_")[1]))
++        if sorted(fb["data"].keys()) != sorted(keys):
++            fails.append("demo keys differ between fix and bs")
++        for dk in keys:
++            if dk not in fb["data"]:
++                continue
++            x, y = ff["data"][dk], fb["data"][dk]
++            tag = x.attrs.get("source_tag", dk); tag = tag.decode() if isinstance(tag, bytes) else str(tag)
++            st = dict(tag=tag, rows=int(len(x["obs/robot0_joint_pos"])))
++            F = []
++            if len(y["obs/robot0_joint_pos"]) != st["rows"]:
++                F.append("row count differs")
++            else:
++                if not np.array_equal(x["obs/aria_ts"][:], y["obs/aria_ts"][:]):
++                    F.append("aria_ts differ")
++                if not np.array_equal(x["obs/aria_image"][:], y["obs/aria_image"][:]):
++                    F.append("aria_image differ")
++                for s in ("left", "right"):
++                    st[f"state_hand_{s}_qpos"] = dict(max_abs=float(np.abs(
++                        x[f"obs/hand_{s}_qpos"][:] - y[f"obs/hand_{s}_qpos"][:]).max()))
++                    a = x[f"obs/eef_{s}_proprio"][:].reshape(-1, 4, 4)[:, :3, 3]
++                    b = y[f"obs/eef_{s}_proprio"][:].reshape(-1, 4, 4)[:, :3, 3]
++                    dsp = np.linalg.norm(b.astype(float) - a.astype(float), axis=1)
++                    p999, mx = float(np.quantile(dsp, 0.999)), float(dsp.max())
++                    st[f"hand_{s}_world_disp"] = dict(p999_cm=p999 * 100, max_cm=mx * 100, mean_cm=float(dsp.mean() * 100))
++                    if p999 > HAND_P999_M or mx > HAND_MAX_M:
++                        F.append(f"{s} hand world displacement p99.9 {p999*100:.2f} cm / max {mx*100:.2f} cm "
++                                 f"exceeds {HAND_P999_M*100:.0f}/{HAND_MAX_M*100:.0f} cm")
++                bp = y["obs/robot_base_pose"][:]
++                big = int((np.linalg.norm(np.diff(bp[:, :2], axis=0), axis=1) > BASE_STEP_M).sum())
++                st["bs_base_steps_gt30mm"] = big
++                if big > BASE_MAX_FRAMES:
++                    F.append(f"base >30mm steps on {big} frames (> {BASE_MAX_FRAMES})")
++                for g, nm in ((x, "fix"), (y, "bs")):
++                    for k in ("obs/robot0_joint_pos", "actions/joint", "obs/eef_right_proprio", "obs/eef_left_proprio"):
++                        if not np.isfinite(g[k][:]).all():
++                            F.append(f"{nm} {k} not finite")
++                if fk is not None:
++                    for g, nm in ((x, "fix"), (y, "bs")):
++                        st[f"fk_{nm}"] = s2 = fk_audit(fk, g)
++                        for s in s2:
++                            if s2[s]["frames_gt20mm"] > FK_MAX_FRAMES:
++                                F.append(f"{nm} {s} FK residual > 20 mm on {s2[s]['frames_gt20mm']} frames (> {FK_MAX_FRAMES})")
++            st["fails"] = F
++            demos[dk] = st
++            fails += [f"{dk} ({tag}): {m}" for m in F]
++            print(f"{dk:9s} {tag:24s} {'PASS' if not F else 'FAIL ' + '; '.join(F)}  "
++                  f"hand p99.9 L {st.get('hand_left_world_disp', {}).get('p999_cm', float('nan')):.2f} / "
++                  f"R {st.get('hand_right_world_disp', {}).get('p999_cm', float('nan')):.2f} cm", flush=True)
++    res = dict(version="gate_basefix fix1124-repro 2026-11-29 (re-implementation)", fix=os.path.abspath(args.fix),
++               bs=os.path.abspath(args.bs), criteria=dict(hand_p999_cm=HAND_P999_M * 100, hand_max_cm=HAND_MAX_M * 100,
++               fk_residual_mm=FK_RES_M * 1000, fk_max_frames=FK_MAX_FRAMES, base_step_mm=BASE_STEP_M * 1000,
++               base_max_frames=BASE_MAX_FRAMES, fk_audit=not args.skip_fk), n_demos=len(demos),
++               n_pass=sum(not d["fails"] for d in demos.values()), fails=fails, demos=demos)
++    with open(args.out, "w") as f:
++        json.dump(res, f, indent=2)
++    print(f"gate: {res['n_pass']}/{res['n_demos']} demos pass -> {args.out}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/projects/xhand_teleop/aria_egoposer/merge_hdf5_shards.py b/projects/xhand_teleop/aria_egoposer/merge_hdf5_shards.py
+new file mode 100644
+index 00000000..970f80ee
+--- /dev/null
++++ b/projects/xhand_teleop/aria_egoposer/merge_hdf5_shards.py
+@@ -0,0 +1,44 @@
++"""Merge HDF5 shards written by build_hdf5_basefix.py --shard I N (fix1124-repro, 2026-11-29).
++
++Demo keys are global (demo_<k> = k-th tag of the full --tags list), so shards never collide. Demos are copied
++in index order; data attrs come from the first shard except "total", which is recomputed.
++usage: python merge_hdf5_shards.py --out OUT.hdf5 SHARD.hdf5 [SHARD.hdf5 ...]
++"""
++import argparse
++import os
++
++import h5py
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--out", required=True)
++    ap.add_argument("shards", nargs="+")
++    args = ap.parse_args()
++    shards = [s for s in args.shards if os.path.exists(s)]
++    tmp = args.out + ".tmp"
++    with h5py.File(tmp, "w") as fo:
++        do = fo.create_group("data")
++        items = []
++        for s in shards:
++            with h5py.File(s, "r") as fi:
++                items += [(int(k.split("_")[1]), k, s) for k in fi["data"].keys()]
++        keys = [k for _, k, _ in items]
++        assert len(keys) == len(set(keys)), "duplicate demo keys across shards"
++        total = 0
++        for i, s in enumerate(shards):
++            with h5py.File(s, "r") as fi:
++                if i == 0:
++                    for k, v in fi["data"].attrs.items():
++                        do.attrs[k] = v
++        for _, k, s in sorted(items):
++            with h5py.File(s, "r") as fi:
++                fi.copy(fi["data"][k], do, name=k)
++                total += int(fi["data"][k].attrs.get("num_samples", 0))
++        do.attrs["total"] = int(total)
++    os.replace(tmp, args.out)
++    print(f"merged {len(items)} demos from {len(shards)} shards -> {args.out}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/projects/xhand_teleop/aria_egoposer/render_four_panel.py b/projects/xhand_teleop/aria_egoposer/render_four_panel.py
+index 8c0a991c..a3d1eda8 100644
+--- a/projects/xhand_teleop/aria_egoposer/render_four_panel.py
++++ b/projects/xhand_teleop/aria_egoposer/render_four_panel.py
+@@ -186,6 +186,8 @@ def main():
+     ap.add_argument("--cam_azimuth", type=float, default=None, help="override auto azimuth")
+     ap.add_argument("--cam_elevation", type=float, default=-14.0)
+     ap.add_argument("--cam_distance", type=float, default=None)
++    ap.add_argument("--cam_lookat", type=float, nargs=2, default=None, metavar=("X", "Y"),
++                    help="override the auto camera target (so several renders share one camera)")
+     ap.add_argument("--preview_frame", type=int, default=-1, help=">=0: write single PNG and exit")
+     ap.add_argument("--no_text", action="store_true", help="no panel titles, no timecodes")
+     ap.add_argument("--stills", default=None,
+@@ -248,7 +250,7 @@ def main():
+     # ---------------- one fixed camera for P1-P3 (frame the full-body bbox + robot path) ----------------
+     body_xy = J[:n, :, :2].reshape(-1, 2)
+     pts = np.vstack([body_xy, bp[ridx, :2] @ R2.T + t2])
+-    c = pts.mean(0)
++    c = pts.mean(0) if args.cam_lookat is None else np.asarray(args.cam_lookat, float)
+     ext = float(max(pts[:, 0].ptp(), pts[:, 1].ptp()))
+     v = np.linalg.svd(sh[:n] - sh[:n].mean(0))[2][0]            # dominant walking direction
+     azim = args.cam_azimuth if args.cam_azimuth is not None else float(np.degrees(np.arctan2(v[1], v[0]))) + 90.0
+diff --git a/projects/xhand_teleop/aria_egoposer/run_aria_egoposer.py b/projects/xhand_teleop/aria_egoposer/run_aria_egoposer.py
+index 92d8a56b..089bdc3b 100644
+--- a/projects/xhand_teleop/aria_egoposer/run_aria_egoposer.py
++++ b/projects/xhand_teleop/aria_egoposer/run_aria_egoposer.py
+@@ -151,8 +151,9 @@ def main():
+     ap.add_argument("--wrist_mode", default="landmark", choices=["landmark", "raw"])
+     ap.add_argument("--calibrate", action="store_true",
+                     help="search per-side wrist offsets and use the best")
+-    ap.add_argument("--head_height", type=float, default=1.60,
+-                    help="lift Aria positions so the head starts at this height (m)")
++    ap.add_argument("--head_height", type=float, default=float(os.environ.get("FIX_HEAD_HEIGHT", 1.60)),
++                    help="lift Aria positions so the head starts at this height (m); "
++                         "default 1.60 or env FIX_HEAD_HEIGHT (fix1124-repro)")
+     ap.add_argument("--no_pad_warmup", action="store_true",
+                     help="disable first-frame warm-up padding (then the first 80 frames "
+                          "= 1.33s are dropped; default pads so output is time-aligned).")
+diff --git a/projects/xhand_teleop/aria_egoposer/trim_pair_hdf5.py b/projects/xhand_teleop/aria_egoposer/trim_pair_hdf5.py
+new file mode 100644
+index 00000000..1c5e0c1d
+--- /dev/null
++++ b/projects/xhand_teleop/aria_egoposer/trim_pair_hdf5.py
+@@ -0,0 +1,109 @@
++"""Paired tail trim (+ strict hand validity) for a pass-1 / base-smoothed HDF5 pair -- fix1124-repro (2026-11-29).
++
++The cut of every demo is computed ONCE, from the pass-1 (no-BS) file, and applied identically to both files,
++so the pair stays frame-aligned (the BS gate compares them frame by frame):
++    end = trim_hdf5.keep_end(pass-1 demo)          last active motion + buffer, first frozen-landmark frame
++    end = min(end, first frame with either hand untracked)     --strict (Nov "strict bilateral validity, no
++                                                                bridging": the reader holds the last pose
++                                                                through dropouts; those frames are dropped)
++Demos shorter than --min_frames after the cut (Nov rule: > 1 s), missing from either file, or listed as failed
++in --gate_json are dropped from BOTH outputs; the survivors are renumbered demo_0..demo_{m-1} in order.
++Only tail cuts are made (never the head), so robot_base_pose and the SE(2) deltas stay consistent.
++
++usage: python trim_pair_hdf5.py --fix_in A --bs_in B --fix_out A2 --bs_out B2 [--strict] [--gate_json G]
++                                [--buffer 18] [--min_frames 61] [--report R.json]
++"""
++import argparse
++import json
++import os
++import sys
++
++import numpy as np
++import h5py
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, HERE)
++import trim_hdf5 as TH  # noqa: E402  (keep_end, _copy_trimmed; reads ARIA_ARTIFACTS)
++
++
++def strict_end(g, tag, fps=60.0):
++    """First HDF5 row whose grid frame has either hand untracked (len(rows) if none)."""
++    p = os.path.join(TH.A, f"{tag}_smpl.npz")
++    s = np.load(p)
++    ok = s["left_valid"].astype(bool) & s["right_valid"].astype(bool)
++    gf = np.clip(np.round(g["obs/robot_ts"][:] * fps).astype(int), 0, len(ok) - 1)
++    bad = np.flatnonzero(~ok[gf])
++    return int(bad[0]) if len(bad) else int(len(gf))
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--fix_in", required=True); ap.add_argument("--bs_in", required=True)
++    ap.add_argument("--fix_out", required=True); ap.add_argument("--bs_out", required=True)
++    ap.add_argument("--strict", action="store_true")
++    ap.add_argument("--gate_json", default=None)
++    ap.add_argument("--buffer", type=int, default=18)
++    ap.add_argument("--min_frames", type=int, default=61, help="keep only demos longer than 1 s at 60 Hz")
++    ap.add_argument("--report", default=None)
++    args = ap.parse_args()
++
++    gate_failed = set()
++    if args.gate_json:
++        g = json.load(open(args.gate_json))
++        gate_failed = {dk for dk, st in g["demos"].items() if st["fails"]}
++    rows, out_k = [], 0
++    tmp = (args.fix_out + ".tmp", args.bs_out + ".tmp")
++    with h5py.File(args.fix_in, "r") as ff, h5py.File(args.bs_in, "r") as fb, \
++            h5py.File(tmp[0], "w") as of, h5py.File(tmp[1], "w") as ob:
++        for src, dst in ((ff, of), (fb, ob)):
++            dg = dst.create_group("data")
++            for k, v in src["data"].attrs.items():
++                dg.attrs[k] = v
++        totals = [0, 0]
++        for dk in sorted(ff["data"].keys(), key=lambda s: int(s.split("_")[1])):
++            x = ff["data"][dk]
++            tag = x.attrs.get("source_tag", dk); tag = tag.decode() if isinstance(tag, bytes) else str(tag)
++            rec = dict(demo_in=dk, tag=tag)
++            if dk not in fb["data"]:
++                rec.update(kept=False, reason="missing in BS file"); rows.append(rec); continue
++            if dk in gate_failed:
++                rec.update(kept=False, reason="failed BS gate"); rows.append(rec); continue
++            end, N, dropped = TH.keep_end(x, tag, args.buffer)
++            rec.update(N=N, trim_end=end, dropout_trim=bool(dropped))
++            if args.strict:
++                se = strict_end(x, tag)
++                rec["strict_end"] = se
++                end = min(end, se)
++            rec["end"] = end
++            if end < args.min_frames:
++                rec.update(kept=False, reason=f"{end} frames after cut (< {args.min_frames})"); rows.append(rec); continue
++            nk = f"demo_{out_k}"; out_k += 1
++            for i, (src, dst) in enumerate(((ff, of), (fb, ob))):
++                g = src["data"][dk]
++                dd = dst["data"].create_group(nk)
++                TH._copy_trimmed(g, dd, N, end)
++                dd.attrs["num_samples"] = end
++                dd.attrs["orig_num_samples"] = N
++                dd.attrs["orig_demo_key"] = dk
++                bp = dd["obs"]["robot_base_pose"][:]
++                dd.attrs["base_path_m"] = float(np.sum(np.hypot(np.diff(bp[:, 0]), np.diff(bp[:, 1]))))
++                totals[i] += end
++            rec.update(kept=True, demo_out=nk); rows.append(rec)
++        for dst, t in zip((of, ob), totals):
++            dst["data"].attrs["total"] = int(t)
++    os.replace(tmp[0], args.fix_out); os.replace(tmp[1], args.bs_out)
++    kept = [r for r in rows if r.get("kept")]
++    print(f"trim_pair: kept {len(kept)}/{len(rows)} demos; strict={args.strict}")
++    for r in rows:
++        if not r.get("kept"):
++            print(f"  dropped {r['demo_in']} {r['tag']}: {r['reason']}")
++        elif args.strict and r["strict_end"] < r["trim_end"]:
++            print(f"  {r['tag']}: strict validity cut {r['trim_end'] - r['strict_end']} more frames "
++                  f"({(r['trim_end'] - r['strict_end']) / 60:.2f} s) than the tail trim")
++    if args.report:
++        with open(args.report, "w") as f:
++            json.dump(dict(strict=args.strict, buffer=args.buffer, min_frames=args.min_frames, demos=rows), f, indent=2)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/projects/xhand_teleop/aria_egoposer/vrs_to_all.sh b/projects/xhand_teleop/aria_egoposer/vrs_to_all.sh
+index 41a81617..3fc805bd 100755
+--- a/projects/xhand_teleop/aria_egoposer/vrs_to_all.sh
++++ b/projects/xhand_teleop/aria_egoposer/vrs_to_all.sh
+@@ -23,6 +23,12 @@
+ #     --video         render a 4-panel mp4 for the first successful recording (needs rgb512; slow)
+ #     --name NAME     dataset name written into metadata.json (default: INPUT basename)
+ #     --dry_run       print the manifest + config and exit
++#     --fix1124       fix1124-repro variant (2026-11-29; RE-IMPLEMENTED from recovered specs, not the Skynet
++#                     code): CPF head (ARIA_HEAD=cpf), measured wrists (ARIA_WRIST=measured), head height
++#                     FIX_HEAD_HEIGHT (default 1.60), two-pass base smoothing + gate, paired tail trim with
++#                     strict hand validity. Writes <group>.hdf5 (fixes, no BS) and <group>_bs.hdf5 (+ BS),
++#                     plus _firm versions with --firm. Use a NEW OUT_DIR (work/ intermediates differ).
++#     --bs_shards N   parallel processes for the two-pass BS build (default 8; --fix1124 only)
+ #
+ #   environment overrides (defaults = this workstation; SET THESE ON SKYNET)
+ #     ARIA_PY       python with projectaria_tools           (env "aria2")
+@@ -40,11 +46,17 @@ set -uo pipefail
+ # ---------- args ----------
+ [ $# -ge 2 ] || { sed -n 2,40p "$0"; exit 1; }
+ INPUT=$(readlink -f "$1"); OUT=$(readlink -f -m "$2"); shift 2
+-NJOBS=8; RES=224; DO_RGB=1; DO_FIRM=0; DO_VIDEO=0; DRY=0; NAME=""
++NJOBS=8; RES=224; DO_RGB=1; DO_FIRM=0; DO_VIDEO=0; DRY=0; NAME=""; FIX=0; BS_SHARDS=8
+ while [ $# -gt 0 ]; do case "$1" in
+   --njobs) NJOBS=$2; shift 2;;  --res) RES=$2; shift 2;;  --name) NAME=$2; shift 2;;
+   --no_rgb) DO_RGB=0; shift;;   --firm) DO_FIRM=1; shift;;  --video) DO_VIDEO=1; shift;;
++  --fix1124) FIX=1; shift;;     --bs_shards) BS_SHARDS=$2; shift 2;;
+   --dry_run) DRY=1; shift;;     *) echo "unknown option $1"; exit 1;; esac; done
++if [ "$FIX" = 1 ]; then
++  # stage switches are read from the environment by the stage scripts (aria_vrs_reader.py --head,
++  # run_aria_egoposer.py --head_height, write_bone_csv.py --wrist), so the per-recording loop is unchanged
++  export ARIA_HEAD=cpf ARIA_WRIST=measured FIX_HEAD_HEIGHT=${FIX_HEAD_HEIGHT:-1.60}
++fi
+ 
+ # ---------- locations ----------
+ HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+@@ -72,6 +84,14 @@ echo "=== vrs_to_all: preflight ==="
+ [ -x "$ARIA_PY" ]     && chk "$ARIA_PY"     "import projectaria_tools"        "aria env: projectaria_tools"
+ [ -x "$EGOPOSER_PY" ] && chk "$EGOPOSER_PY" "import torch"                    "egoposer env: torch"
+ [ -x "$RBY1_PY" ]     && chk "$RBY1_PY"     "import mujoco, h5py, scipy, robosuite" "rby1 env: mujoco/h5py/scipy/robosuite"
++if [ "$FIX" = 1 ]; then
++  for f in build_hdf5_basefix.py gate_basefix.py trim_pair_hdf5.py merge_hdf5_shards.py; do
++    [ -f "$AE/$f" ] && echo "  ok   fix1124-repro: $f" || { echo "  FAIL fix1124-repro: missing $AE/$f"; fail=1; }
++  done
++  grep -q ARIA_HEAD "$AE/aria_vrs_reader.py" && grep -q ARIA_WRIST "$AE/write_bone_csv.py" && grep -q FIX_HEAD_HEIGHT "$AE/run_aria_egoposer.py" \
++    && echo "  ok   fix1124-repro: stage switches (ARIA_HEAD=$ARIA_HEAD ARIA_WRIST=$ARIA_WRIST FIX_HEAD_HEIGHT=$FIX_HEAD_HEIGHT)" \
++    || { echo "  FAIL fix1124-repro: stage scripts lack ARIA_HEAD/ARIA_WRIST/FIX_HEAD_HEIGHT"; fail=1; }
++fi
+ [ $fail -eq 0 ] || { echo "preflight failed — fix the paths above (see env overrides in the header)"; exit 2; }
+ 
+ # ---------- manifest: tag <TAB> group <TAB> vrs ----------
+@@ -99,6 +119,8 @@ NREC=$(wc -l < "$MAN"); [ "$NREC" -gt 0 ] || { echo "no .vrs found under $INPUT"
+ echo "=== config ==="
+ printf "  input   %s\n  out     %s\n  dataset %s\n  recordings %s in %s group(s)\n  njobs %s  res %s  rgb %s  firm %s  video %s\n" \
+   "$INPUT" "$OUT" "$NAME" "$NREC" "$(cut -f2 "$MAN" | sort -u | wc -l)" "$NJOBS" "$RES" "$DO_RGB" "$DO_FIRM" "$DO_VIDEO"
++[ "$FIX" = 1 ] && printf "  variant fix1124-repro: head %s, wrist %s, head height %s m, base smoothing + gate (%s shards), strict validity\n" \
++  "$ARIA_HEAD" "$ARIA_WRIST" "$FIX_HEAD_HEIGHT" "$BS_SHARDS"
+ [ $DRY -eq 1 ] && { echo "--- manifest ---"; cat "$MAN"; exit 0; }
+ export AE ARIA_PY EGOPOSER_PY RBY1_PY OUT RES DO_RGB DO_VIDEO
+ 
+@@ -139,8 +161,47 @@ build_group() {
+   echo "  built $g.hdf5 (${#tags[@]} demos)$([ "$DO_FIRM" = 1 ] && echo " + ${g}_firm.hdf5")"
+ }
+ export -f build_group; export MAN DO_FIRM
++
++# ---------- per-group, --fix1124: D two-pass (fix + BS, sharded) -> gate -> E paired trim + strict -> [F firm] ----------
++build_group_fix() {
++  local g=$1 tags=() L="$OUT/logs/_build_$1.log" S="$OUT/_shards" R="$OUT/_raw" pids=() ok=1
++  for t in $(awk -F'\t' -v g="$g" '$2==g{print $1}' "$MAN"); do [ -f "$ARIA_ARTIFACTS/${t}_human.csv" ] && tags+=("$t"); done
++  [ "${#tags[@]}" -gt 0 ] || { echo "  $g: 0 usable recordings"; return; }
++  mkdir -p "$S" "$R"; : > "$L"
++  export BASEFIX_LOG="$OUT/logs/basefix-checks_$g.jsonl"; : > "$BASEFIX_LOG"
++  echo "### D two-pass build (fix + BS), $BS_SHARDS shards" >> "$L"
++  for i in $(seq 0 $((BS_SHARDS - 1))); do
++    OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 "$RBY1_PY" "$AE/build_hdf5_basefix.py" --no_firm --res "$RES" \
++      --tags "${tags[@]}" --shard "$i" "$BS_SHARDS" --out "$S/${g}_bs_s$i.hdf5" --fix_out "$S/${g}_fix_s$i.hdf5" \
++      > "$OUT/logs/_bs_${g}_s$i.log" 2>&1 &
++    pids+=($!)
++  done
++  for p in "${pids[@]}"; do wait "$p" || ok=0; done
++  [ $ok = 1 ] || { echo "  $g: BS BUILD FAILED (see logs/_bs_${g}_s*.log)"; return; }
++  { "$RBY1_PY" "$AE/merge_hdf5_shards.py" --out "$R/${g}_fix_raw.hdf5" "$S/${g}_fix_s"*.hdf5 \
++    && "$RBY1_PY" "$AE/merge_hdf5_shards.py" --out "$R/${g}_bs_raw.hdf5" "$S/${g}_bs_s"*.hdf5 \
++    && rm -rf "$S"; } >> "$L" 2>&1 || { echo "  $g: MERGE FAILED (see logs/_build_$g.log)"; return; }
++  { echo "### gate"; "$RBY1_PY" "$AE/gate_basefix.py" "$R/${g}_fix_raw.hdf5" "$R/${g}_bs_raw.hdf5" "$OUT/gate_basefix_$g.json"; } >> "$L" 2>&1 \
++    || { echo "  $g: GATE FAILED TO RUN (see logs/_build_$g.log)"; return; }
++  { echo "### E paired trim + strict validity"; "$RBY1_PY" "$AE/trim_pair_hdf5.py" --fix_in "$R/${g}_fix_raw.hdf5" \
++      --bs_in "$R/${g}_bs_raw.hdf5" --fix_out "$OUT/$g.hdf5" --bs_out "$OUT/${g}_bs.hdf5" --strict \
++      --gate_json "$OUT/gate_basefix_$g.json" --report "$OUT/trim_report_$g.json"; } >> "$L" 2>&1 \
++    || { echo "  $g: TRIM FAILED (see logs/_build_$g.log)"; return; }
++  if [ "$DO_FIRM" = 1 ]; then
++    { echo "### F firm (fix, bs)"; "$RBY1_PY" "$AE/apply_firm_to_hdf5.py" --in_hdf5 "$OUT/$g.hdf5" --out_hdf5 "$OUT/${g}_firm.hdf5" \
++      && "$RBY1_PY" "$AE/apply_firm_to_hdf5.py" --in_hdf5 "$OUT/${g}_bs.hdf5" --out_hdf5 "$OUT/${g}_bs_firm.hdf5"; } >> "$L" 2>&1
++  fi
++  echo "  built $g.hdf5 (fixes) + ${g}_bs.hdf5 (+ base smoothing)$([ "$DO_FIRM" = 1 ] && echo " + _firm versions");" \
++       "gate: $(python3 -c "import json;g=json.load(open('$OUT/gate_basefix_$g.json'));print(f\"{g['n_pass']}/{g['n_demos']} pass\")")"
++}
++export -f build_group_fix; export BS_SHARDS
++if [ "$FIX" = 1 ]; then
++  echo "=== per-group (fix1124-repro): D two-pass fix+BS -> gate -> E paired trim + strict$([ "$DO_FIRM" = 1 ] && echo ' -> F firm') ==="
++  for g in $(cut -f2 "$MAN" | sort -u); do build_group_fix "$g" & done; wait
++else
+ echo "=== per-group: D build (collision OFF) -> E trim$([ "$DO_FIRM" = 1 ] && echo ' -> F firm') ==="
+ for g in $(cut -f2 "$MAN" | sort -u); do build_group "$g" & done; wait
++fi
+ 
+ # ---------- G manifest + metadata ----------
+ TM="$OUT/tag_manifest.tsv"; : > "$TM"
+@@ -148,8 +209,28 @@ while IFS=$'\t' read -r tag g vrs; do
+   st=$(cat "$OUT/logs/$tag.status" 2>/dev/null || echo FAIL_unknown)
+   printf "%s\t%s\t%s\t%s\n" "$tag" "$g" "$(basename "$vrs")" "$st" >> "$TM"
+ done < "$MAN"
++VARIANT_ARGS=()
++if [ "$FIX" = 1 ]; then
++  VJ="$OUT/variant_fix1124repro.json"
++  cat > "$VJ" <<EOF_V
++{
++  "name": "fix1124-repro",
++  "date": "$(date +%F)",
++  "caveat": "fix1124-repro RE-IMPLEMENTS the Nov 24 retarget fixes and base smoothing from records recovered in EgoVerse rby1_local_chendong recovery/ (no Skynet code). The base-smoothing POSITION filter is a reconstructed design. Never present these files as the Skynet fix1124/BS releases.",
++  "head": "cpf: head_p = p_dev + R_dev t_device_cpf, head_R = R_dev R_device_cpf F (aria_vrs_reader.py --head cpf)",
++  "wrist": "measured: wrist bones = Aria landmark 5, fingers unshifted (write_bone_csv.py --wrist measured)",
++  "head_height_m": $FIX_HEAD_HEIGHT,
++  "hands": "on-device hand tracking (no MPS)",
++  "base_smoothing": "build_hdf5_basefix.py two-pass: heading = zero-phase 0.5 Hz head heading (drawer_qc_v2 rule); fix_straight position, cross-path 0.25 Hz, along-path 0.5 Hz, standing blend 0.05-0.20 m; gate_basefix.py",
++  "strict_validity": "every demo cut at its first untracked-hand frame (trim_pair_hdf5.py --strict)",
++  "files": {"<group>.hdf5": "fixes, no base smoothing", "<group>_bs.hdf5": "fixes + base smoothing", "*_firm.hdf5": "+ firm-grasp residual"},
++  "code": "SEW-Geometric-Teleop $(git -C "$SEW_REPO" rev-parse --abbrev-ref HEAD 2>/dev/null) @ $(git -C "$SEW_REPO" rev-parse --short HEAD 2>/dev/null)$([ -n "$(git -C "$SEW_REPO" status --porcelain 2>/dev/null)" ] && echo ' + uncommitted changes')"
++}
++EOF_V
++  VARIANT_ARGS=(--variant_json "$VJ" --head_height "$FIX_HEAD_HEIGHT")
++fi
+ "$RBY1_PY" "$AE/write_hdf5_metadata.py" --outdir "$OUT" --manifest "$TM" --vrs_root "$INPUT" \
+-    --dataset_name "$NAME" --res "$RES" $([ "$DO_FIRM" = 1 ] && echo --firm)
++    --dataset_name "$NAME" --res "$RES" $([ "$DO_FIRM" = 1 ] && echo --firm) "${VARIANT_ARGS[@]}"
+ 
+ # ---------- optional: 4-panel video of the first ok recording ----------
+ if [ "$DO_VIDEO" = 1 ]; then
+diff --git a/projects/xhand_teleop/aria_egoposer/write_bone_csv.py b/projects/xhand_teleop/aria_egoposer/write_bone_csv.py
+index 2c1c4762..02f17919 100644
+--- a/projects/xhand_teleop/aria_egoposer/write_bone_csv.py
++++ b/projects/xhand_teleop/aria_egoposer/write_bone_csv.py
+@@ -83,8 +83,13 @@ MPS_TO_BONE_L = {
+ MPS_WRIST, MPS_THUMB_PROX = 5, 6
+ 
+ 
+-def build_frame_bones(P, head_R, lm_left, lm_right):
++WRIST_MODES = ("smpl", "measured")    # smpl = Sep 7 behaviour (default)
++
++
++def build_frame_bones(P, head_R, lm_left, lm_right, wrist="smpl"):
+     """One frame. P (22,3) SMPL world; head_R (3,3) FLU; lm_* (21,3) world. -> {id:(pos,quat_xyzw)}."""
++    if wrist not in WRIST_MODES:
++        raise ValueError(f"wrist must be one of {WRIST_MODES}, got {wrist!r}")
+     bones = {}
+     ident = np.array([0.0, 0.0, 0.0, 1.0])
+     for bid, sj in SMPL_TO_BONE.items():
+@@ -95,9 +100,16 @@ def build_frame_bones(P, head_R, lm_left, lm_right):
+     head_quat = Rot.from_matrix(head_R @ Mfix.T).as_quat()   # xyzw
+     bones[7] = (P[15].copy(), head_quat)
+ 
+-    # Fingers from Aria landmarks, shifted so Aria wrist (lm5) -> SMPL wrist.
+-    for lm, smpl_wrist, base in ((lm_left, 20, 0), (lm_right, 21, 26)):
+-        shift = P[smpl_wrist] - lm[MPS_WRIST]
++    # Fingers from Aria landmarks.
++    #   wrist="smpl" (Sep 7): wrist bones = SMPL wrists; fingers shifted so Aria wrist (lm5) -> SMPL wrist.
++    #   wrist="measured" (fix1124-repro, gen1-fix-proposal.md): wrist bones = measured lm5 and the
++    #   finger landmarks stay at their measured positions (no shift).
++    for lm, smpl_wrist, base, wrist_bid in ((lm_left, 20, 0, 19), (lm_right, 21, 26, 45)):
++        if wrist == "measured":
++            shift = np.zeros(3)
++            bones[wrist_bid] = (lm[MPS_WRIST].copy(), ident.copy())
++        else:
++            shift = P[smpl_wrist] - lm[MPS_WRIST]
+         for mi, lbid in MPS_TO_BONE_L.items():
+             bones[lbid + base] = (lm[mi] + shift, ident.copy())
+         # thumb metacarpal (20/46): MPS has no thumb CMC -> midpoint(wrist, thumb proximal)
+@@ -109,7 +121,7 @@ def build_frame_bones(P, head_R, lm_left, lm_right):
+     return bones
+ 
+ 
+-def write_csv(out_path, smpl_npz):
++def write_csv(out_path, smpl_npz, wrist="smpl"):
+     d = np.load(smpl_npz, allow_pickle=True)
+     P = d["positions"]            # (N,22,3)
+     R_global = d["R_global"]      # (N,22,3,3) (unused except head, which we take from head_R)
+@@ -123,18 +135,19 @@ def write_csv(out_path, smpl_npz):
+     lines = [header]
+     for i in range(N):
+         t = i / fps
+-        bones = build_frame_bones(P[i], head_R[i], lmL[i], lmR[i])
++        bones = build_frame_bones(P[i], head_R[i], lmL[i], lmR[i], wrist=wrist)
+         for bid in sorted(bones):
+             p, q = bones[bid]
+             lines.append(f"{t:.6f},bone,{bid},{p[0]:.6f},{p[1]:.6f},{p[2]:.6f},"
+                          f"{q[0]:.6f},{q[1]:.6f},{q[2]:.6f},{q[3]:.6f}\n")
+     with open(out_path, "w") as f:
+         f.writelines(lines)
+-    print(f"wrote {out_path}: {N} frames @ {fps}Hz, {len(SMPL_TO_BONE)+len(MPS_TO_BONE_L)*2+10} bones/frame")
++    print(f"wrote {out_path}: {N} frames @ {fps}Hz, {len(SMPL_TO_BONE)+len(MPS_TO_BONE_L)*2+10} bones/frame"
++          f"  wrist={wrist}")
+     return d
+ 
+ 
+-def validate(smpl_npz, n_check=5):
++def validate(smpl_npz, n_check=5, wrist="smpl"):
+     """Run the REAL _default_process_bones_to_action on generated bones; check S/E/W vs SMPL."""
+     from projects.shared_devices.xr_robot_teleop_client import XRRTCBodyPoseDevice
+     from xr_robot_teleop_server.schemas.body_pose import Bone
+@@ -143,7 +156,7 @@ def validate(smpl_npz, n_check=5):
+     print("\n--- validation: _default_process_bones_to_action on generated bones ---")
+     ok = 0
+     for i in np.linspace(0, len(P) - 1, n_check).astype(int):
+-        bd = build_frame_bones(P[i], head_R[i], lmL[i], lmR[i])
++        bd = build_frame_bones(P[i], head_R[i], lmL[i], lmR[i], wrist=wrist)
+         bones = [Bone(id=bid, position=list(p), rotation=list(q)) for bid, (p, q) in bd.items()]
+         action = XRRTCBodyPoseDevice._default_process_bones_to_action(bones)
+         if action is None or action.get("left_sew") is None:
+@@ -153,7 +166,8 @@ def validate(smpl_npz, n_check=5):
+         Rwb = action["R_world_upper_body"]; sc = action["p_world_upper_body"]
+         W_body = action["left_sew"][6:9]
+         W_world = sc + Rwb @ W_body
+-        err = np.linalg.norm(W_world - P[i, 20]) * 1000
++        W_ref = lmL[i][MPS_WRIST] if wrist == "measured" else P[i, 20]
++        err = np.linalg.norm(W_world - W_ref) * 1000
+         ok += err < 5
+         print(f"  frame {i}: left_sew OK, head_rot {action['head_rotation'].shape}, "
+               f"L-wrist roundtrip err {err:.2f} mm, fingers L={len(action['left_fingers'])}")
+@@ -165,10 +179,12 @@ def main():
+     ap.add_argument("--smpl_npz", required=True)
+     ap.add_argument("--out", required=True)
+     ap.add_argument("--validate", action="store_true")
++    ap.add_argument("--wrist", choices=WRIST_MODES, default=os.environ.get("ARIA_WRIST", "smpl"),
++                    help="wrist bones: smpl (Sep 7) or measured lm5 (fix1124-repro); env ARIA_WRIST")
+     args = ap.parse_args()
+-    write_csv(args.out, args.smpl_npz)
++    write_csv(args.out, args.smpl_npz, wrist=args.wrist)
+     if args.validate:
+-        validate(args.smpl_npz)
++        validate(args.smpl_npz, wrist=args.wrist)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/projects/xhand_teleop/aria_egoposer/write_hdf5_metadata.py b/projects/xhand_teleop/aria_egoposer/write_hdf5_metadata.py
+index 5a629d60..569a622a 100644
+--- a/projects/xhand_teleop/aria_egoposer/write_hdf5_metadata.py
++++ b/projects/xhand_teleop/aria_egoposer/write_hdf5_metadata.py
+@@ -26,6 +26,8 @@ def main():
+     ap.add_argument("--firm", action="store_true", help="firm-grasp residual WAS applied")
+     ap.add_argument("--res", type=int, default=224)
+     ap.add_argument("--head_height", type=float, default=1.60)
++    ap.add_argument("--variant_json", default=None,
++                    help="JSON describing a pipeline variant (e.g. fix1124-repro); recorded verbatim")
+     args = ap.parse_args()
+ 
+     man = {}
+@@ -71,6 +73,13 @@ def main():
+         ],
+         "hdf5_files": {},
+     }
++    if args.variant_json:
++        with open(args.variant_json) as f:
++            variant = json.load(f)
++        meta["variant"] = variant
++        meta["pipeline"]["variant"] = variant.get("name", "?")
++        if variant.get("caveat"):
++            meta["caveats"].insert(0, variant["caveat"])
+ 
+     for h in sorted(glob.glob(os.path.join(args.outdir, "*.hdf5"))):
+         name = os.path.basename(h)
+-- 
+2.25.1
+

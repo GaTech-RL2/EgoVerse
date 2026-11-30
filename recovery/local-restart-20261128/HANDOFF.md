@@ -6,6 +6,10 @@ restarted on Chuye's home PC (Ubuntu, RTX 2080 SUPER 8 GB). This runbook lets
 another machine reproduce that state and continue to training. For what is and
 is not recovered, read the cross-check section of [RECOVERY_GAPS.md](../RECOVERY_GAPS.md).
 
+**Status 2026-11-29:** this runbook was run on ws6. The Sep 7 pipeline reproduced bit-for-bit and all 72 fridge
+takes went through it. The lost Nov 24 fixes were rebuilt as **fix1124-repro**, without the arm fix. See
+[ws6-20261129/README.md](ws6-20261129/README.md).
+
 ## 0. Scope
 
 - **Pipeline:** the Sep 7 version, from `kczttm/SEW-Geometric-Teleop` branch
