@@ -1,0 +1,364 @@
+"""Pure CP7 successor checks and evaluation selection, with no execution interface."""
+
+import base64
+import gzip
+import hashlib
+import io
+import json
+import re
+from collections import Counter
+from datetime import datetime, timezone
+
+from .pear_collection_metrics import TARGETS, need
+from .pear_fixed_evaluation import split_roster
+
+
+def decode(record):
+    """Read bounded, digest-checked JSON directly from an inline gzip receipt."""
+    ref = record["reference"]
+    size = ref["bytes"]
+    need(
+        type(size) is int
+        and 0 < size <= 32_000_000
+        and len(record["gzip"]) <= 44_000_000,
+        "oversized record",
+    )
+    blob = base64.b64decode(record["gzip"], validate=True)
+    with gzip.GzipFile(fileobj=io.BytesIO(blob)) as stream:
+        raw = stream.read(size + 1)
+    need(
+        len(raw) == size and hashlib.sha256(raw).hexdigest() == ref["sha256"],
+        "artifact digest mismatch",
+    )
+    return json.loads(raw)
+
+
+def collected_state(raw, *, sha256, step):
+    """Decode a pinned native capture. The caller still checks the sampled policy."""
+    need(
+        len(raw) <= 16_000_000 and hashlib.sha256(raw).hexdigest() == sha256,
+        "changed snapshot",
+    )
+    capture = json.loads(raw)["successor"]
+    need(capture["step"] == step and capture["status"] == "captured", "missing capture")
+    return decode(capture["records"]["state"])
+
+
+def check_reservations(
+    split_bytes, configs, *, inventory_sha256, groups, dispatches, history
+):
+    """Apply the prospective training exclusion to reset IDs and scene aliases."""
+    reserved, members = split_roster(split_bytes)
+    digest = history["inventory_binding_sha256"]
+    need(
+        digest == inventory_sha256
+        and re.fullmatch("[0-9a-f]{64}", digest)
+        and len(configs) == 2012,
+        "Frozen inventory binding required",
+    )
+    scenes = {name: configs[name]["scene_sha256"] for name in reserved}
+    need(
+        all(scenes[k] == v["scene_sha256"] for k, v in members.items()),
+        "Evaluation scene changed",
+    )
+    excluded = frozenset(scenes.values())
+    _state_check(groups, dispatches, history, excluded, reserved, configs)
+
+
+def _allow(group, scenes, reserved):
+    need(
+        group["config_id"] not in reserved and group["scene_sha256"] not in scenes,
+        "Reserved reset or scene",
+    )
+
+
+def _state_check(groups, dispatches, history, scenes, reserved, configs):
+    actual = Counter(history["reset_dispatches"])
+    for uid, g in groups.items():
+        _allow(g, scenes, reserved)
+        need(g["group_uid"] == uid, "Group identity")
+        c = configs[g["config_id"]]
+        need(
+            g["scene_sha256"] == c["scene_sha256"] and g["suite"] == c["suite"],
+            "Wrong scene or suite",
+        )
+        actual[g["config_id"]] += 1
+        for draw in g.get("episodes", []):
+            _allow(draw, scenes, reserved)
+            need(
+                all(
+                    draw[k] == g[k]
+                    for k in (
+                        "suite",
+                        "group_uid",
+                        "config_id",
+                        "scene_sha256",
+                        "policy_snapshot_sha256",
+                    )
+                ),
+                "Episode crossed reset or policy",
+            )
+    need(
+        dict(actual) == dict(dispatches),
+        "Dispatch counts must equal inherited counts plus new draws",
+    )
+
+
+def publication_counts(
+    value, record, first, after, release, *, policy_step, expected_witness
+):
+    """Project folder activity. Only the verified publication admits all 512 episodes."""
+    need(type(policy_step) is int and policy_step >= 7, "invalid policy step")
+    w = value["witness"]
+    need(
+        value["read_only"] is True
+        and value["identity"] == record["identity"] == release["active_service"]
+        and value["update"] == release["update"]
+        and value["stages"]
+        == dict(
+            collection="running",
+            gradient="waiting",
+            commit="waiting",
+            serving="waiting",
+            evaluation="waiting",
+        )
+        and first - 5 <= value["observed"] <= after + 5
+        and 0 <= after - first <= 60
+        and all(value["child"][f] == record["CHILD"][f] for f in ("pid", "birth"))
+        and all(value["controller"][f] == record["OWNER"][f] for f in ("pid", "birth")),
+        "collector owner or journal changed",
+    )
+    need(
+        w
+        and w["policy"] == release["policy"]["sha256"]
+        and w["checkpoint"] == release["checkpoint"]["sha256"]
+        and w["count"] == 512
+        and w["groups"] == 64
+        and type(w["tokens"]) is int
+        and 512 <= w["tokens"] <= 512 * 256000,
+        "await the original selection witness",
+    )
+    need(
+        w == expected_witness
+        and -5 <= value["observed"] - value["controller_time"] <= 120,
+        "changed selection",
+    )
+    counts = [
+        value["folders"].get(k, {}).get("count", 0)
+        for k in ("learner-episodes", "sampler-heads", "freeze-verification")
+    ]
+    need(all(type(v) is int and 0 <= v <= 512 for v in counts), "invalid count")
+    return dict(
+        learner_records=counts[0],
+        sampler_heads=counts[1],
+        freeze_records=counts[2],
+        selected=512,
+        original_tokens=w["tokens"],
+        authority=False,
+        publication_verified=False,
+        observed=value["observed"],
+        policy=policy_step,
+        step=policy_step + 1,
+    )
+
+
+def published(output, receipt, *, update, previous_cohort_sha256):
+    """Recheck the selection proof against the original completion receipt."""
+    need(
+        output["phase"] == "collection_published" and not output.get("fault"),
+        "collection incomplete",
+    )
+    proof = output["verified_512"]
+    reference = proof["receipt"]
+    need(
+        len(receipt) == reference["bytes"]
+        and hashlib.sha256(receipt).hexdigest() == reference["sha256"]
+        and {k: v for k, v in proof.items() if k != "receipt"} == json.loads(receipt),
+        "unbound receipt",
+    )
+    need(
+        proof["verified"] is True
+        and proof["episodes"] == 512
+        and proof["optimizer_calls"] == 0
+        and proof["groups"] == TARGETS
+        and type(proof["tokens"]) is int
+        and 512 <= proof["tokens"] <= 512 * 256000
+        and proof["marker"] == output["completed"]
+        and proof["marker"]["update"] == update
+        and proof["cohort"] == proof["marker"]["cohort"]
+        and proof["cohort"]["sha256"] != previous_cohort_sha256,
+        "incomplete or reused cohort",
+    )
+    return proof
+
+
+def slim(r):
+    return {k: r[k] for k in ("sha256", "uri", "bytes")}
+
+
+def release(step, prev, records, obs, *, lineage, model, revision, checkpoint_sha256):
+    """Reconcile six sealed records against one journal update and its predecessor.
+
+    The returned structure is for private chaining. It contains checkpoint references.
+    """
+    need(
+        type(step) is int
+        and step >= 8
+        and all(isinstance(x, str) and x for x in (lineage, model, revision)),
+        "missing release identity",
+    )
+    refs = {
+        k: slim(records[k]["reference"])
+        for k in ["commit", "serving", "ACK", "policy", "checkpoint", "durable"]
+    }
+
+    def get(k):
+        return decode(records[k])
+
+    commit, serve, ack, policy, cp, durable = map(get, refs)
+    journal = obs["readback"]["journal"]
+    ctx = journal["context"]
+    ref = refs["checkpoint"]
+    parent = commit["context"]
+    need(
+        obs["readback"]["read_only"] is True
+        and obs["readback"]["errors"] == []
+        and obs["commit"] == commit
+        and obs["serving"] == serve
+        and serve["context"] == parent
+        and parent["lineage_id"] == ctx["lineage_id"] == policy["lineage_id"] == lineage
+        and parent["incoming_step"] == prev["step"] == step - 1
+        and ctx["incoming_step"] == step
+        and parent["checkpoint_reference"] == prev["checkpoint"]
+        and parent["policy_reference"]["sha256"]
+        == prev["policy_sha256"]
+        == ack["previous_policy_snapshot_sha256"]
+        and policy["previous_policy_reference"] == parent["policy_reference"],
+        "journal or parent mismatch",
+    )
+    update = journal["completed_updates"][durable["previous_update_id"]]
+    need(
+        update["context"] == parent
+        and update["commit"] == refs["commit"]
+        and update["serving"] == refs["serving"],
+        "journal stage mismatch",
+    )
+    need(
+        commit["stage"] == "commit"
+        and serve["stage"] == "serving"
+        and commit["passed"] is True
+        and serve["passed"] is True
+        and commit["complete_unmerged_checkpoint_verified"] is True
+        and serve["exact_ACK_verified"] is True
+        and cp["qualification_only"] is False
+        and policy["qualification_only"] is False
+        and ack["qualification_only"] is False
+        and type(cp["optimizer_calls"]) is type(commit["optimizer_calls"]) is int
+        and cp["optimizer_calls"] == commit["optimizer_calls"] == 1
+        and policy["model"] == model
+        and policy["model_revision"] == revision
+        and durable["actual_Adam"]
+        == policy["logical_step"]
+        == commit["logical_step"]
+        == ack["adapter_step"]
+        == cp["logical_step"]
+        == step
+        and durable["completed_updates"] == step - 7
+        and durable["context"] == ctx,
+        "update not completed",
+    )
+    need(
+        all(
+            d["checkpoint_reference"] == ref
+            for d in (serve, commit, ctx, policy, ack, durable)
+        )
+        and ctx["policy_reference"]
+        == refs["policy"]
+        == serve["policy_reference"]
+        == ack["policy_reference"]
+        == durable["serving_policy_reference"]
+        and serve["ACK_reference"] == refs["ACK"] == durable["parent_ACK_reference"]
+        and durable["serving_artifact_reference"] == refs["serving"]
+        and ack["policy_snapshot_sha256"] == refs["policy"]["sha256"],
+        "release mismatch",
+    )
+    need(ref["sha256"] == checkpoint_sha256, "unexpected checkpoint")
+    if step > 8:
+        # A commit stores a relative filename, the next commit resolves its full URI.
+        need(
+            all(
+                cp["incoming_checkpoint_reference"][k] == prev["weights"][k]
+                for k in ("sha256", "bytes")
+            ),
+            "wrong incoming named weights",
+        )
+    need(
+        policy["served_model"] == ack["served_model"]
+        and policy["inference_fingerprint_sha256"]
+        == ack["inference_fingerprint_sha256"]
+        and policy["inference_bundle_reference"] == ack["inference_bundle_reference"],
+        "serving fingerprint mismatch",
+    )
+    return dict(
+        step=step,
+        scope="GSPO",
+        checkpoint=ref,
+        policy_sha256=refs["policy"]["sha256"],
+        fingerprint=ack["inference_fingerprint_sha256"],
+        inference_bundle=ack["inference_bundle_reference"],
+        served_id=ack["served_model"],
+        weights=cp["unmerged_checkpoint_reference"],
+        durable=refs["durable"],
+        ack=refs["ACK"],
+        released_utc=datetime.fromtimestamp(
+            durable["observed"], timezone.utc
+        ).isoformat(),
+    )
+
+
+def evaluation_order(step):
+    # Keep the chronological journal intact. Sort only the presentation and eligible choices.
+    if step in (7, 8, 9):
+        return (0, step)
+    if step > 9:
+        return (1, -step)
+    return (2, 0 if step == 0 else 7 - step)
+
+
+def next_case(jobs, tasks, *, attempted, models, held_steps=(), held_tasks=()):
+    """Plan one unissued DeepSWE case. The caller supplies the frozen task order.
+
+    Attempt keys are pairs of checkpoint SHA and task ID. An unresolved worker
+    blocks the choice. A returned plan has no ability to launch or retry work.
+    """
+    jobs = [j for j in jobs if j["benchmark"] == "deepswe"]
+    if any(j["state"] in ("running", "needs_reconciliation") for j in jobs):
+        return None
+    need(
+        len(tasks) == len(set(tasks)) and len(jobs) == len({j["step"] for j in jobs}),
+        "duplicate job or case",
+    )
+    choices = []
+    for job in jobs:
+        step = job["step"]
+        model = job.get("endpoint_model") or models.get(step)
+        if (
+            step in held_steps
+            or not model
+            or job["state"] not in ("queued", "infrastructure_error")
+        ):
+            continue
+        digest = job["checkpoint_sha256"]
+        need(
+            type(step) is int and step >= 0 and re.fullmatch("[0-9a-f]{64}", digest),
+            "bad checkpoint",
+        )
+        for rank, task in enumerate(tasks):
+            if task not in held_tasks and (digest, task) not in attempted:
+                group, order = evaluation_order(step)
+                choices.append((group, rank, order, step, task, digest, model))
+                break
+    if not choices:
+        return None
+    _, _, _, step, task, digest, model = min(choices)
+    return dict(step=step, task=task, model=model, sha256=digest)

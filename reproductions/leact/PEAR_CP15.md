@@ -26,6 +26,7 @@ From the repository root, pass a JSON object with one or more of the following s
 | --- | --- |
 | `ledger` | The observed `row`, trusted `parent`, `bindings`, `owner`, expected update `step`, and independent observation time `now` in Unix seconds. An optional `previous` observation checks monotonicity within one attempt. |
 | `sampled` | The raw successor collection `state`, expected `lineage`, sampled checkpoint `step`, and digests `checkpoint`, `policy`, `prior_policy`. |
+| `history` | Earlier `sampled` records in increasing order. Supply a continuous chain from the same lineage, with the current record in `sampled` if present. |
 | `evaluations` | A list of fixed LIBERO result records with `row`, `step`, `policy` and `parallel`. Supply the original digest-matched split file with `--fixed-split`. |
 
 ```sh
@@ -37,10 +38,25 @@ The report checks the supplied metadata against its expected bindings. Keep thos
 
 Each durable batch ACK credits 32 backwards. The report keeps the optimizer return, checkpoint, serving ACK and durable advance separate. Sampled rewards count closed native draws. Usable groups require both binary outcomes, with a final selection of 56 LIBERO and eight reasoning groups. Fixed evaluation has its own table and never contributes training credit. Its mean over 30 tasks requires all 297 grades. Ungraded resets remain visible.
 
+### Checkpoint trends and held-out groups
+
+Open `snapshot.html#cp7-trends` for the training and evaluation series. The raw training rate uses every graded LIBERO draw. The equal-task line appears only after all 30 canonical tasks have grades. The CSV includes usable groups per million generated tokens when every closed LIBERO draw has a known cost. Usable groups per hour uses the interval after the first recorded observation and requires observation times for all groups.
+
+Open `snapshot.html#cp7-heldout` for the separate held-out report. Its tables compare the three suites and all 30 tasks on the same fixed split. Percentage-point differences require full coverage for the task or suite on both checkpoints. The CSV contains one row per checkpoint and task, with provisional coverage flagged. Unknown task-level error counts stay blank when the evaluator retains only its last three errors. The snapshot contains no embedded live results.
+
+## Collection and evaluation automation
+
+`tracking.pear_checkpoint_ingestion` contains the reusable decision and validation functions. It has no network, scheduler or launch dependency.
+
+* `collected_state` decodes a pinned, size-limited capture. `check_reservations` checks the fixed split against the caller's trusted catalogue and inherited sampler history. All 300 reserved resets and their scene aliases remain excluded, including the three earlier dispatches outside the evaluation.
+* `publication_counts` verifies the collection owner, freshness and exact selection witness. File counts measure publication activity. `published` checks the completed 56 plus 8 cohort against the original receipt and rejects reuse of the prior cohort.
+* `release` checks the commit, serving record, ACK, policy, checkpoint and durable observation against the journal and previous checkpoint. Its return value retains private references for chaining. Keep it outside the report.
+* `next_case` selects one unissued DeepSWE case from a supplied checkpoint queue, model availability, ordered task roster, attempt ledger and holds. It blocks on running or unresolved work. It does not dispatch or modify the queue.
+
 ## CPU tests
 
 ```sh
-python -m pytest -q tests/unit/test_pear_gspo_sequence.py tests/unit/test_pear_rollout_replay.py tests/unit/test_pear_snapshot.py
+python -m pytest -q tests/unit/test_pear_gspo_sequence.py tests/unit/test_pear_rollout_replay.py tests/unit/test_pear_snapshot.py tests/unit/test_pear_checkpoint_ingestion.py
 ```
 
 The tests use synthetic tensors and metadata. The loss checks require PyTorch. No saved episodes, model weights, deployment bindings, or split files are needed for the tests. Actual distributed parity, throughput, host memory and independent evaluation require separate run evidence.

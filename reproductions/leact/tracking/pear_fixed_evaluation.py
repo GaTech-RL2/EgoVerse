@@ -25,10 +25,16 @@ def fixed_evaluation(split_bytes, row, *, step, policy, parallel):
         and step >= 0
         and type(parallel) is int
         and 0 < parallel <= TOTAL
-        and re.fullmatch(r"[0-9a-f]{64}", policy)
-        and hashlib.sha256(split_bytes).hexdigest() == SPLIT,
+        and re.fullmatch(r"[0-9a-f]{64}", policy),
         "Unbound checkpoint or evaluation split",
     )
+    _, members = split_roster(split_bytes)
+    return _results(row, members, parallel, step=step, policy=policy)
+
+
+def split_roster(split_bytes):
+    """The three prior dispatches stay reserved, outside the evaluation roster."""
+    need(hashlib.sha256(split_bytes).hexdigest() == SPLIT, "Unbound evaluation split")
     split = json.loads(split_bytes)
     need(
         split["schema"] == "pear.fixed.libero.v1"
@@ -54,7 +60,7 @@ def fixed_evaluation(split_bytes, row, *, step, policy, parallel):
         "Bad population or seed scope",
     )
 
-    return _results(row, members, parallel, step=step, policy=policy)
+    return frozenset(split["reserved_from_training"]), members
 
 
 def _results(row, members, parallel, *, step, policy):
@@ -165,4 +171,6 @@ def _results(row, members, parallel, *, step, policy):
         complete=complete,
         macro_sr=macro,
         suites=suites,
+        tasks=tasks,
+        split_sha256=SPLIT,
     )

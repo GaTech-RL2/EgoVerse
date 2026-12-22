@@ -1,20 +1,24 @@
 """Build a private offline report from locally supplied PEAR metadata."""
 
 import argparse
+import base64
 import json
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 
+from .pear_checkpoint_trends import comparisons, history_csv, history_rows, task_csv
 from .pear_collection_metrics import collection, need
 from .pear_fixed_evaluation import fixed_evaluation
 from .pear_update_progress import project
 
 
-def snapshot(*, ledger=None, sampled=None, split_bytes=None, evaluations=()):
+def snapshot(
+    *, ledger=None, sampled=None, split_bytes=None, evaluations=(), history=()
+):
     """Accept the arguments of the three validators. Return aggregate fields only."""
     need(
-        ledger is not None or sampled is not None or evaluations,
+        ledger is not None or sampled is not None or evaluations or history,
         "No observations supplied",
     )
     training = project(**ledger) if ledger is not None else None
@@ -36,8 +40,9 @@ def snapshot(*, ledger=None, sampled=None, split_bytes=None, evaluations=()):
         )
         fixed.append(fixed_evaluation(split_bytes, **receipt))
         seen.add(receipt["step"])
+    trends = history_rows(history, sampled, draws, zip(evaluations, fixed, strict=True))
     fixed.sort(key=lambda item: item["checkpoint"])
-    return dict(training=training, collection=draws, evaluations=fixed)
+    return dict(training=training, collection=draws, evaluations=fixed, trends=trends)
 
 
 def table(columns, rows):
@@ -61,6 +66,131 @@ def rate(x):
     return "—" if x is None else f"{x:.1%}"
 
 
+def download(label, name, raw):
+    payload = base64.b64encode(raw).decode("ascii")
+    return f'<a download="{escape(name)}" href="data:text/csv;base64,{payload}">{escape(label)}</a>'
+
+
+def plot(rows):
+    series = [
+        ("training_sr", "#09634f", "Training"),
+        ("equal_task_sr", "#1667aa", "Equal tasks"),
+        ("heldout_macro", "#813ea3", "Held-out"),
+    ]
+    start, end = rows[0]["checkpoint"], rows[-1]["checkpoint"]
+    scores = [r[k] for r in rows for k, _, _ in series if r.get(k) is not None]
+    if not scores:
+        return "<p>Waiting for graded draws.</p>"
+    ceiling = min(1, max(0.05, (int(max(scores) * 20) + 1) / 20))
+    svg = [
+        '<svg viewBox="0 0 820 245" role="img" aria-label="Success rates by checkpoint">'
+    ]
+    for i in range(5):
+        y = 195 - 40 * i
+        svg.append(
+            f'<path d="M64 {y}H790" stroke="#d3e1e5"/><text x="4" y="{y + 5}">{ceiling * i / 4:.1%}</text>'
+        )
+    for i, (key, color, title) in enumerate(series):
+        svg.append(
+            f'<text x="{70 + i * 198}" y="20" fill="{color}" font-weight="bold">{title}</text>'
+        )
+        previous = None
+        for row in rows:
+            step = row["checkpoint"]
+            x = 420 if start == end else 70 + 710 * (step - start) / (end - start)
+            if not i:
+                svg.append(
+                    f'<text x="{x}" y="224" text-anchor="middle">CP{step}</text>'
+                )
+            value = row.get(key)
+            if value is None:
+                previous = None
+                continue
+            y = 195 - 160 * value / ceiling
+            if previous and previous[0] + 1 == step:
+                svg.append(
+                    f'<path d="M{previous[1]} {previous[2]}L{x} {y}" stroke="{color}" stroke-width="2.5"/>'
+                )
+            svg.append(
+                f'<circle cx="{x}" cy="{y}" r="4.5" fill="{color}"><title>CP{step} {title} {value:.2%}</title></circle>'
+            )
+            previous = (step, x, y)
+    return "<div>" + "".join(svg) + "</svg></div>"
+
+
+def trends(rows):
+    content = ['<h2 id="cp7-trends">LIBERO checkpoint trends</h2>']
+    if not rows:
+        return content + ["<p>No sampled policy or evaluation supplied.</p>"]
+    content.extend(
+        [
+            plot(rows),
+            "<p>Training includes all graded LIBERO draws before selection. Equal weighting requires all 30 tasks. Gaps indicate missing grades.</p>",
+            table(
+                [
+                    "Policy",
+                    "Solved / graded",
+                    "Training SR",
+                    "Equal tasks",
+                    "Held-out macro",
+                    "Tasks graded",
+                    "Usable / closed",
+                    "Ungraded",
+                ],
+                (
+                    [
+                        f"CP{r['checkpoint']}",
+                        f"{r['successes']} / {r['graded']}" if "graded" in r else "—",
+                        rate(r.get("training_sr")),
+                        rate(r.get("equal_task_sr")),
+                        rate(r.get("heldout_macro")),
+                        r.get("graded_tasks", "—"),
+                        f"{r['usable']} / {r['closed']}" if "closed" in r else "—",
+                        r.get("ungraded", "—"),
+                    ]
+                    for r in rows
+                ),
+            ),
+            download(
+                "Download checkpoint CSV", "pear-checkpoints.csv", history_csv(rows)
+            ),
+        ]
+    )
+    return content
+
+
+def heldout_tables(evaluations):
+    steps = [r["checkpoint"] for r in evaluations]
+    content = []
+    for key, title in [("suites", "Suite"), ("tasks", "Task")]:
+        output = []
+        for r in comparisons(evaluations, key):
+            label = r.get("task", r["suite"])
+            if r["checkpoint"] == steps[0]:
+                output.append([label])
+            count = f"{r['successes']} / {r['graded']}"
+            if r["provisional"]:
+                count += f" · {r['planned']} planned"
+            output[-1].append(f"{rate(r['success_rate'])} ({count})")
+            if r["changes"]:
+                delta = list(r["changes"].values())[-1]
+                output[-1].append("—" if delta is None else f"{delta:+.2f} pp")
+        headers = [title]
+        for i, step in enumerate(steps):
+            headers.append(f"CP{step} SR")
+            if i:
+                headers.append(f"Δ {step}–{steps[i - 1]}")
+        content.append(table(headers, output))
+    name = "pear-" + "-".join(f"cp{k}" for k in steps) + "-heldout-task.csv"
+    return [
+        content[0],
+        "<details><summary>All 30 held-out tasks</summary>",
+        content[1],
+        "</details>",
+        download("Download held-out task CSV", name, task_csv(evaluations)),
+    ]
+
+
 def render(data):
     """Render a self-contained HTML report. No raw identities or images are embedded."""
     output = [
@@ -74,8 +204,12 @@ div{overflow:auto;border:1px solid #cfdce1;border-radius:.6rem;background:white}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 th,td{padding:.85rem;white-space:nowrap;text-align:right}th{background:#154756;color:white;font-size:.88rem}
 th:first-child,td:first-child{text-align:left}tr+tr{border-top:1px solid #e3ecef}
+svg{min-width:36rem;width:100%;display:block}div,details{margin:1rem 0}summary{cursor:pointer;font-weight:bold}a{color:#125f79}
 </style><body><main><h1>PEAR training snapshot</h1>"""
     ]
+    output.append(
+        '<nav><a href="#cp7-trends">Checkpoint trends</a> · <a href="#cp7-heldout">Held-out groups</a></nav>'
+    )
     train = data["training"]
     if train:
         timestamp = datetime.fromtimestamp(
@@ -149,8 +283,9 @@ th:first-child,td:first-child{text-align:left}tr+tr{border-top:1px solid #e3ecef
         output.append(
             "<p>Only closed groups are shown. Each usable group has eight graded draws with both outcomes.</p>"
         )
+    output.extend(trends(data["trends"]))
+    output.append('<h2 id="cp7-heldout">Independent LIBERO evaluation</h2>')
     if data["evaluations"]:
-        output.append("<h2>Independent LIBERO evaluation</h2>")
         output.append(
             table(
                 [
@@ -177,6 +312,9 @@ th:first-child,td:first-child{text-align:left}tr+tr{border-top:1px solid #e3ecef
         output.append(
             "<p>The task mean requires grades for all 297 reserved resets across 30 tasks. Evaluation contributes no optimizer credit.</p>"
         )
+        output.extend(heldout_tables(data["evaluations"]))
+    else:
+        output.append("<p>Waiting for verified held-out results.</p>")
     return "".join(output) + "</main></body></html>"
 
 
@@ -185,7 +323,7 @@ def main(argv=None):
     parser.add_argument(
         "packet",
         type=Path,
-        help="Local JSON containing ledger, sampled and/or evaluations",
+        help="Local JSON containing ledger, sampled, history and/or evaluations",
     )
     parser.add_argument(
         "--fixed-split", type=Path, help="Original fixed-297 split bytes for evaluation"

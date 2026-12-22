@@ -1,11 +1,15 @@
 """Check offline PEAR projections with synthetic journal, sampler and evaluation inputs."""
 
 import base64
+import csv
+import io
 import json
+import re
 from copy import deepcopy
 
 import pytest
 
+from reproductions.leact.tracking import pear_checkpoint_trends as trends
 from reproductions.leact.tracking import pear_collection_metrics as metrics
 from reproductions.leact.tracking import pear_fixed_evaluation as evaluation
 from reproductions.leact.tracking import pear_snapshot as dashboard
@@ -266,7 +270,7 @@ def sampled():
 
 def add(packet, outcomes, suite="libero-pear-standard", selected=False):
     groups = packet["state"]["groups"]
-    uid = f"run-policy000014-group{len(groups)}"
+    uid = f"run-policy{packet['step']:06d}-group{len(groups)}"
     common = dict(
         group_uid=uid,
         suite=suite,
@@ -369,9 +373,10 @@ def fixed(monkeypatch):
     members = [
         dict(
             config_id=str(i),
-            task=f"task{i // 99}_{i % 99 % 10}",
+            task=f"libero-pear-{evaluation.SUITES[i // 99].split('_')[1]}-task0{i % 99 % 10}",
             suite=evaluation.SUITES[i // 99],
             seed_namespace=f"fixed/{i}",
+            scene_sha256=digest(f"scene{i}"),
         )
         for i in range(297)
     ]
@@ -446,7 +451,7 @@ def test_macro_requires_complete_evaluation(monkeypatch):
         lambda r: r.update(current=["1", "1"]),
         lambda r: r.update(macro_sr=0),
         lambda r: r.update(successes=1),
-        lambda r: r["tasks"].pop("task0_1"),
+        lambda r: r["tasks"].pop("libero-pear-goal-task01"),
     ],
 )
 def test_eval_never_mixes_policies_or_ungraded(monkeypatch, change):
@@ -479,7 +484,7 @@ def test_html_and_json_only_include_aggregates(monkeypatch, tmp_path, capsys):
         "private-id",
         "<script",
         "group_uid",
-        "task0_1",
+        "fixed/1",
         digest("policy14"),
     ):
         assert private not in html + output
@@ -488,3 +493,159 @@ def test_html_and_json_only_include_aggregates(monkeypatch, tmp_path, capsys):
     ] = digest("changed")
     with pytest.raises(ValueError):
         dashboard.snapshot(**packet, split_bytes=split)
+
+
+def test_heldout_group_comparisons_and_downloads(monkeypatch):
+    split, example = fixed(monkeypatch)
+    inputs = []
+    for step in (7, 8, 9):
+        item = deepcopy(example)
+        item["step"] = step
+        item["policy"] = digest(str(step))
+        row = item["row"]
+        row.update(
+            actual_optimizer_step=step,
+            policy_snapshot_sha256=item["policy"],
+            observed=297,
+            graded=297,
+            successes=297 if step == 9 else 0,
+            macro_sr=1.0 if step == 9 else 0.0,
+            complete=True,
+        )
+        for key, v in row["tasks"].items():
+            n = 9 if key.endswith("9") else 10
+            v.update(graded=n, successes=n if step == 9 else 0)
+        inputs.append(item)
+    data = dashboard.snapshot(split_bytes=split, evaluations=inputs[::-1])
+    html = dashboard.render(data)
+    for anchor in ("cp7-trends", "cp7-heldout"):
+        assert f'id="{anchor}"' in html and f'href="#{anchor}"' in html
+    assert "All 30 held-out tasks" in html and "CP9 Held-out 100.00%" in html
+    assert 'download="pear-cp7-cp8-cp9-heldout-task.csv"' in html
+    raw = base64.b64decode(re.findall('href="data:text/csv;base64,([^"]+)"', html)[-1])
+    rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+    assert len(rows) == 90 and len({r["task"] for r in rows}) == 30
+    assert len(trends.comparisons(data["evaluations"], "suites")) == 9
+    for step in (7, 8, 9):
+        expected = [r for r in rows if r["checkpoint"] == str(step)]
+        assert len(expected) == 30 and sum(int(r["graded"]) for r in expected) == 297
+        if step == 9:
+            assert all(
+                float(r["change_vs_cp7_pp"]) == float(r["change_vs_cp8_pp"]) == 100
+                for r in expected
+            )
+    # No complete-population delta from partial task coverage.
+    inputs[-1]["row"].update(
+        complete=False, macro_sr=None, observed=296, graded=296, successes=296
+    )
+    inputs[-1]["row"]["tasks"]["libero-pear-goal-task00"].update(graded=9, successes=9)
+    partial = dashboard.snapshot(split_bytes=split, evaluations=inputs)
+    assert partial["trends"][-1]["heldout_macro"] is None
+    row = next(
+        r
+        for r in trends.comparisons(partial["evaluations"], "tasks")
+        if r["provisional"]
+    )
+    assert row["changes"] == {7: None, 8: None}
+
+
+def test_equal_task_rate_requires_all_tasks_and_full_costs():
+    record = sampled()
+    for i, task in enumerate(sorted(trends.TASKS)):
+        group = add(record, [1, 0] * 4 if i == 0 else [0] * 8)
+        group["first_observed_unix"] = 1000
+        for item in [group, group["filter"], *group["episodes"]]:
+            item.update(config_id=task + "-trial1", generated_tokens=100)
+    extra = add(record, [1, 0] * 4)
+    extra["first_observed_unix"] = 4600
+    for item in [extra, extra["filter"], *extra["episodes"]]:
+        item.update(config_id=sorted(trends.TASKS)[0] + "-trial2", generated_tokens=100)
+    point = dashboard.snapshot(sampled=record)["trends"][0]
+    assert point["training_sr"] == pytest.approx(8 / 248)
+    assert point["equal_task_sr"] == pytest.approx(0.5 / 30)
+    assert point["usable_per_hour"] == 1
+    assert point["generated_tokens"] == 24800
+    assert point["usable_per_million"] == pytest.approx(2e6 / 24800)
+    del extra["episodes"][0]["generated_tokens"]
+    del record["state"]["groups"][group["group_uid"]]
+    point = dashboard.snapshot(sampled=record)["trends"][0]
+    assert point["equal_task_sr"] is None and point["usable_per_million"] is None
+
+
+def test_history_requires_the_original_chain_and_matching_policy(monkeypatch):
+    current = sampled()
+    previous = sampled()
+    previous.update(
+        step=13,
+        policy=digest("policy13"),
+        checkpoint=digest("checkpoint13"),
+        prior_policy=digest("policy12"),
+    )
+    previous["state"].update(
+        policy_snapshot_sha256=previous["policy"],
+        initial_checkpoint_sha256=previous["checkpoint"],
+    )
+    previous["state"]["inherited_sampler_history"]["source_policy_snapshot_sha256"] = (
+        previous["prior_policy"]
+    )
+    add(previous, [1] * 8)
+    values = dashboard.snapshot(sampled=current, history=[previous])
+    assert [x["checkpoint"] for x in values["trends"]] == [13, 14]
+    with pytest.raises(ValueError):
+        dashboard.snapshot(sampled=current, history=[previous, previous])
+    split, inputs = fixed(monkeypatch)
+    inputs["policy"] = inputs["row"]["policy_snapshot_sha256"] = digest("other")
+    with pytest.raises(ValueError, match="evaluation policy"):
+        dashboard.snapshot(sampled=current, evaluations=[inputs], split_bytes=split)
+
+
+@pytest.mark.parametrize(
+    "change", ["alias", "name", "draw", "dispatch", "ancestry", "catalogue"]
+)
+def test_prospective_exclusion_blocks_reset_and_scene_aliases(monkeypatch, change):
+    from reproductions.leact.tracking.pear_checkpoint_ingestion import (
+        check_reservations,
+    )
+
+    split, _ = fixed(monkeypatch)
+    keys = [
+        *json.loads(split)["reserved_from_training"],
+        *(f"new{i}" for i in range(1712)),
+    ]
+    configs = {
+        k: dict(scene_sha256=digest(f"scene{k}"), suite="libero-pear-standard")
+        for k in keys
+    }
+    group = dict(
+        group_uid="gid",
+        config_id="new0",
+        policy_snapshot_sha256=digest("current"),
+        **configs["new0"],
+    )
+    draw = group.copy()
+    group["episodes"] = [draw]
+    params = dict(
+        groups={"gid": group},
+        dispatches={"new0": 2},
+        history=dict(
+            inventory_binding_sha256=digest("inventory"), reset_dispatches={"new0": 1}
+        ),
+        inventory_sha256=digest("inventory"),
+    )
+    check_reservations(split, configs, **params)
+    if change == "alias":
+        group["scene_sha256"] = draw["scene_sha256"] = configs["new0"][
+            "scene_sha256"
+        ] = configs["a"]["scene_sha256"]
+    elif change == "name":
+        group["config_id"] = "a"
+    elif change == "draw":
+        draw["policy_snapshot_sha256"] = digest("other")
+    elif change == "dispatch":
+        params["dispatches"]["new0"] = 1
+    elif change == "ancestry":
+        params["inventory_sha256"] = digest("new")
+    else:
+        configs["1"]["scene_sha256"] = digest("elsewhere")
+    with pytest.raises(ValueError):
+        check_reservations(split, configs, **params)
