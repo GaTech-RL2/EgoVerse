@@ -1,0 +1,474 @@
+"""Offline CP15 assignment replay and conservative backfill simulation.
+
+All identifiers come from callers. Decisions refer to a simulated instant.
+No endpoint, deployment credential or scheduler is used.
+"""
+
+import hashlib
+import json
+import math
+import re
+from collections import Counter, deque
+from dataclasses import dataclass
+from math import isfinite
+
+LIB = "libero-pear-standard"
+HOSTS = ("primary", "peer1", "peer2", "peer3")
+WIDTH = 16
+SIZE = 8
+ISSUE_FIELDS = (
+    "group_uid",
+    "lineage_id",
+    "suite",
+    "family",
+    "group_size",
+    "config_id",
+    "scene_sha256",
+    "policy_snapshot_sha256",
+    "routing_dispatch_ordinal",
+    "dispatch_index",
+    "rollout_route",
+    "serving_registry_reference",
+)
+
+
+def dispatch_key(row):
+    """Immutable routing identity. No outcome, timing, or future grade in it."""
+    return sha(
+        json.dumps(
+            {k: row[k] for k in ISSUE_FIELDS},
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode()
+    )
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def require(test, why):
+    if not test:
+        raise ValueError(why)
+
+
+@dataclass(frozen=True)
+class Scope:
+    """Expected assignment identity, independent of the observed owner and frame."""
+
+    manifest: str
+    policy: str
+    cohort_prefix: str
+
+    def __post_init__(self):
+        require(
+            all(
+                type(h) is str and re.fullmatch("[0-9a-f]{64}", h)
+                for h in (self.policy, self.manifest)
+            ),
+            "identity digest",
+        )
+        require(
+            type(self.cohort_prefix) is str and self.cohort_prefix.endswith("-"),
+            "group prefix",
+        )
+
+    def uid_ok(self, k):
+        return type(k) is str and bool(
+            re.fullmatch(re.escape(self.cohort_prefix) + r"[0-9a-f]{32}", k)
+        )
+
+
+def admission_view(row):
+    """Strip future outcomes before computing an assignment."""
+    return {**{k: row[k] for k in ISSUE_FIELDS}, "status": "inflight"}
+
+
+@dataclass(frozen=True)
+class Owner:
+    # Pre-draw fence. Outstanding counts include issued work whose peer has not
+    # started yet. The owner alone knows global debt, ordinal and issuer identity.
+    slot: str
+    active: tuple  # two (uid, routing ordinal) pairs on this host
+    peer_issued: int  # cumulative assignments on this peer
+    total_outstanding: int
+    libero_outstanding: int
+    libero_usable: int
+    next_ordinal: int
+    now: float
+    owner: str
+    actor: str
+    expected_key: str  # pinned identity of the next archived group
+    manifest: str
+    policy: str
+    width: int = 2
+    global_limit: int = 16
+    target: int = 56
+    healthy: bool = True
+    draining: bool = False
+    pending_unaccounted: bool = False
+
+
+@dataclass(frozen=True)
+class Frame:
+    # Local state copied under IncrementalNativeSlots.lock, or a simulation
+    # thereof. A remote pulse is not a local frame. Receipts are represented by
+    # slots.released, populated only after the original durable publish returns.
+    slot: str
+    owner: str
+    actor: str
+    at: float
+    remaining: frozenset  # (uid, draw) still registered
+    leased: frozenset
+    released: frozenset  # cumulative, including earlier groups
+    registered: frozenset  # all group IDs seen during this peer lifetime
+    free: int
+    waiting: int = 0
+    unleased: int = 0
+    capacity: int = WIDTH
+    local: bool = False
+    unresolved_fault: bool = False
+
+
+def replicas(ordinal):
+    return tuple((ordinal * SIZE + i) % 4 for i in range(SIZE))
+
+
+def authorize_mirror(
+    owner, lane, candidate, *, scope, experiment=False, per_replica=False
+):
+    """No effects. Only a synthetic fresh 3-slot review may yield 'simulate'.
+
+    The replay uses an already assigned archival UID for the next event in its
+    private sequence. No live capability or job is generated. Decisions refer to
+    the instant *before* synthetic issue, so debt excludes the proposed group.
+    """
+    if experiment is not True:
+        return "disabled"
+    try:
+        if (
+            type(owner) is not Owner
+            or type(lane) is not Frame
+            or type(candidate) is not dict
+            or type(per_replica) is not bool
+        ):
+            return "malformed"
+        a, z, g = owner, lane, candidate
+        if (
+            type(scope) is not Scope
+            or a.manifest != scope.manifest
+            or a.policy != scope.policy
+            or a.slot not in HOSTS[1:]
+            or z.slot != a.slot
+            or a.healthy is not True
+            or a.draining is not False
+            or a.pending_unaccounted is not False
+            or z.local is not True
+            or z.unresolved_fault is not False
+            or (z.owner, z.actor) != (a.owner, a.actor)
+            or a.actor == a.owner
+            or any(not re.fullmatch("[0-9a-f]{64}", s) for s in (a.owner, a.actor))
+        ):
+            return "authority"
+        if (
+            not all(
+                type(t) in (float, int) and isfinite(t) and t >= 0
+                for t in (a.now, z.at)
+            )
+            or z.at != a.now
+        ):
+            return "stale"
+        counts = (
+            a.peer_issued,
+            a.global_limit,
+            a.libero_outstanding,
+            a.total_outstanding,
+            a.libero_usable,
+            a.target,
+            a.width,
+            a.next_ordinal,
+            z.capacity,
+            z.free,
+            z.waiting,
+            z.unleased,
+        )
+        if not all(type(n) is int and n >= 0 for n in counts):
+            return "invalid_counts"
+        if (
+            a.width != 3
+            or a.target != 56
+            or a.global_limit != 16
+            or z.capacity != WIDTH
+            or not 2 <= a.libero_outstanding <= a.total_outstanding < a.global_limit
+            or a.peer_issued < 2
+            or a.peer_issued > a.next_ordinal
+            or a.total_outstanding > a.next_ordinal
+            or a.libero_usable + a.libero_outstanding >= a.target
+        ):
+            return "limit_or_quota"
+        if (
+            g["suite"] != LIB
+            or g["family"] != "manipulation"
+            or g["status"] != "inflight"
+            or g["group_size"] != SIZE
+            or type(g["group_size"]) is not int
+            or g["policy_snapshot_sha256"] != a.policy
+            or g["rollout_route"]["slot"] != a.slot
+            or g["rollout_route"]["group_uid"] != g["group_uid"]
+            or g["rollout_route"]["policy_snapshot_sha256"] != a.policy
+            or type(g["routing_dispatch_ordinal"]) is not int
+            or g["routing_dispatch_ordinal"] != a.next_ordinal
+            or g["rollout_route"]["serving_registry_reference"]
+            != g["serving_registry_reference"]
+            or not scope.uid_ok(g["group_uid"])
+            or g["group_uid"] in z.registered
+            or set(g) != set(ISSUE_FIELDS) | {"status"}
+            or dispatch_key(g) != a.expected_key
+        ):
+            return "foreign_or_reordered"
+        if any(
+            type(f) is not frozenset
+            for f in (z.leased, z.released, z.registered, z.remaining)
+        ):
+            return "malformed"
+        if (
+            type(a.active) is not tuple
+            or len(a.active) != 2
+            or len({k for k, n in a.active}) != 2
+            or len({n for k, n in a.active}) != 2
+        ):
+            return "not_two_groups"
+        for k, n in a.active:
+            if not scope.uid_ok(k) or type(n) is not int or not 0 <= n < a.next_ordinal:
+                return "active_identity"
+        if z.waiting or z.unleased or z.remaining != z.leased:
+            return "pending"
+        if z.free + len(z.leased) != WIDTH or z.free < SIZE:
+            return "capacity"
+        if (
+            len(z.registered) != a.peer_issued
+            or not all(map(scope.uid_ok, z.registered))
+            or {k for k, i in z.leased} != {k for k, n in a.active}
+            or any(
+                type(i) is not int or not 0 <= i < SIZE
+                for k, i in z.leased | z.released
+            )
+            or not z.leased.isdisjoint(z.released)
+            or z.leased | z.released
+            != {(k, i) for k in z.registered for i in range(SIZE)}
+        ):
+            return "release_or_assignment"
+        if per_replica is True and any(
+            sum(i % 4 == j for k, i in z.leased) > 2 for j in range(4)
+        ):
+            return "replica_pressure"
+        return "simulate"
+    except (TypeError, ValueError, IndexError, KeyError, AttributeError, OverflowError):
+        return "malformed"
+
+
+def replay(
+    rows,
+    width=2,
+    *,
+    prior_groups,
+    prior_usable,
+    first_ordinal,
+    peers_only=False,
+    penalty=1.0,
+    fifo=True,
+    guard="logical",
+    primary_only=False,
+):
+    """Prequeue logically. Physical occupancy <=16 per host, <=4 per replica.
+    No reordering groups, skipping missing draws, relabeling or pre-reading outcomes.
+    """
+    require(
+        type(width) is int
+        and width in (2, 3, 4)
+        and type(penalty) in (int, float)
+        and penalty >= 1
+        and math.isfinite(penalty),
+        "width or pressure",
+    )
+    require(
+        guard in ("logical", "one", "whole") and not (primary_only and peers_only),
+        "guard",
+    )
+    require(
+        type(prior_groups) is type(prior_usable) is type(first_ordinal) is int
+        and 0 <= prior_usable <= prior_groups <= first_ordinal
+        and prior_usable < 56,
+        "invalid prefix",
+    )
+    require(
+        all(type(flag) is bool for flag in (fifo, primary_only, peers_only)),
+        "invalid mode",
+    )
+    available = {
+        h: (
+            2
+            if ((peers_only and h == HOSTS[0]) or (primary_only and h != HOSTS[0]))
+            else width
+        )
+        for h in HOSTS
+    }
+    issued = 0
+    usable = prior_usable
+    now = 0.0
+    active = {}
+    running = Counter()
+    waits = Counter()
+    q = {h: deque() for h in HOSTS}
+    used = Counter()
+    maximum = Counter()
+    live = {}
+    completed = set()
+    tags = []
+    prefix = []
+    group_hours = Counter()
+    draw_seconds = Counter()
+    total_queue = 0.0
+    max_wait = 0.0
+    count_wait = 0
+    while active or issued < len(rows):
+        while issued < len(rows) and len(active) < 16 and usable + len(active) < 56:
+            v = rows[issued]
+            h = v["rollout_route"]["slot"]
+            require(
+                h in HOSTS
+                and type(v["group_uid"]) is str
+                and v["group_uid"]
+                and v["group_uid"] not in tags,
+                "unknown host or duplicate group",
+            )
+            if running[h] >= available[h]:
+                break
+            # Include issued draws that have not yet acquired a physical lane.
+            outstanding = [
+                used[h, r] + sum(i % 4 == r for _, i, _ in q[h]) for r in range(4)
+            ]
+            if guard == "one" and sum(outstanding) >= 16:
+                break
+            if guard == "whole" and max(outstanding) > 2:
+                break
+            require(
+                v["routing_dispatch_ordinal"] == issued + first_ordinal,
+                "original order required",
+            )
+            require(
+                len(v["episodes"]) == 8
+                and all(type(e["sample_index"]) is int for e in v["episodes"])
+                and {e["sample_index"] for e in v["episodes"]} == set(range(8)),
+                "eight distinct draws",
+            )
+            prefix.append(prior_groups + min(active, default=issued))
+            active[issued] = 8
+            running[h] += 1
+            for i in range(8):
+                q[h].append((issued, i, now))
+            tags.append(v["group_uid"])
+            issued += 1
+        for h in HOSTS:
+            for _ in range(len(q[h])):
+                index, i, t = q[h][0]
+                r = i % 4
+                if used[h, r] == 4:
+                    if fifo:
+                        break
+                    q[h].rotate(-1)
+                    continue
+                q[h].popleft()
+                key = (index, i)
+                require(
+                    key not in live and key not in completed and used[h, r] < 4,
+                    "duplicate or occupied",
+                )
+                duration = next(
+                    e["seconds"]
+                    for e in rows[index]["episodes"]
+                    if e["sample_index"] == i
+                )
+                require(
+                    type(duration) in (int, float)
+                    and math.isfinite(duration)
+                    and duration > 0,
+                    "invalid draw time",
+                )
+                live[key] = (h, r, duration)
+                used[h, r] += 1
+                total_queue += now - t
+                max_wait = max(max_wait, now - t)
+                count_wait += int(now > t)
+        require(
+            live and sum(used.values()) == len(live) and max(used.values()) <= 4,
+            "stalled",
+        )
+        maximum["groups"] = max(maximum["groups"], len(active))
+        maximum["quota"] = max(maximum["quota"], usable + len(active))
+        maximum["draws"] = max(maximum["draws"], len(live))
+        maximum["per_replica"] = max(maximum["per_replica"], max(used.values()))
+        maximum["group_queue_draws"] = max(
+            maximum["group_queue_draws"], sum(map(len, q.values()))
+        )
+        scale = {h: (penalty if running[h] > 2 else 1.0) for h in HOSTS}
+        dt = min(left * scale[h] for h, r, left in live.values())
+        reason = (
+            "draining"
+            if issued == len(rows)
+            else ("quota" if usable + len(active) >= 56 else "width_or_cap")
+        )
+        waits[reason] += dt
+        for h in HOSTS:
+            group_hours[running[h]] += dt
+            for r in range(4):
+                draw_seconds[used[h, r]] += dt
+        now += dt
+        for key, (h, r, left) in list(live.items()):
+            duration = left - dt / scale[h]
+            if duration > 1e-7:
+                live[key] = (h, r, duration)
+                continue
+            completed.add(key)
+            del live[key]
+            used[h, r] -= 1
+            index, i = key
+            active[index] -= 1
+            if not active[index]:
+                require(type(rows[index]["filter"]["usable"]) is bool, "ungraded group")
+                usable += int(rows[index]["filter"]["usable"])
+                running[h] -= 1
+                del active[index]
+    require(
+        len(completed) == len(rows) * 8
+        and maximum["quota"] <= 56
+        and maximum["groups"] <= 16
+        and usable == 56
+        and tags == [v["group_uid"] for v in rows]
+        and not any(q.values()),
+        "incomplete work",
+    )
+    return dict(
+        width=width,
+        primary_only=primary_only,
+        peers_only=peers_only,
+        guard=guard,
+        excess_pressure=penalty,
+        fifo=fifo,
+        released=len(completed),
+        eligible_added=usable - prior_usable,
+        elapsed_s=now,
+        peaks=maximum,
+        blocked_seconds=waits,
+        replica_seconds_by_live_draws=draw_seconds,
+        host_seconds_by_outstanding_groups=group_hours,
+        average_live_draws_per_replica=sum(k * v for k, v in draw_seconds.items())
+        / now
+        / 16,
+        empty_replica_share=draw_seconds[0] / now / 16,
+        deferred_draws=count_wait,
+        total_lease_queue_s=total_queue,
+        max_lease_queue_s=max_wait,
+        issued_prefix=prefix,
+    )

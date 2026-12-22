@@ -1,0 +1,243 @@
+"""Sampled training draws and group eligibility, separate from fixed evaluation."""
+
+import math
+import re
+from collections import Counter
+
+TARGETS = {"libero-pear-standard": 56, "procedural_reasoning": 8}
+KEYS = ("group_uid", "suite", "config_id", "policy_snapshot_sha256")
+DRAW_KEYS = (
+    *KEYS,
+    "episode_id",
+    "sample_index",
+    "sampled_policy_episode",
+    "diagnostic_only",
+    "qualification_only",
+    "status",
+    "native_reward",
+)
+
+
+def need(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def metric(count, successes, identity, suite=None):
+    need(
+        type(count) is int and type(successes) is int and 0 <= successes <= count,
+        "Original binary reward counts required",
+    )
+    mean = successes / count if count else None
+    return {
+        "id": identity,
+        "suite": suite,
+        "sample_count": count,
+        "native_complete": count,
+        "native_successes": successes,
+        "mean_reward": mean,
+        "reward_variance": mean * (1 - mean) if mean is not None else None,
+        "reward_entropy_bits": -sum(
+            probability * math.log2(probability)
+            for probability in (mean, 1 - mean)
+            if probability > 0
+        )
+        if mean is not None
+        else None,
+        "policy_entropy_bits": None,
+        "within_group_variance": None,
+    }
+
+
+def summary(groups, identity):
+    n = sum(g["graded"] for g in groups)
+    wins = sum(g["successes"] for g in groups)
+    output = metric(n, wins, identity)
+    variances = [
+        g["successes"] * (8 - g["successes"]) / 64 for g in groups if g["graded"] == 8
+    ]
+    output.update(
+        success_rate=output["mean_reward"],
+        closed=len(groups),
+        admitted=sum(g["admitted"] for g in groups),
+        ungraded=len(groups) * 8 - n,
+        within_group_variance=sum(variances) / len(variances) if variances else None,
+    )
+    return output
+
+
+def compact(state):
+    """Discard traces and images before retaining native proof fields locally."""
+    rows = []
+    for uid, g in state["groups"].items():
+        need(
+            uid == g["group_uid"] and g["status"] in ("inflight", "complete"),
+            "Unexpected group status or ID",
+        )
+        if g["status"] != "complete":
+            continue
+        info = {k: g[k] for k in (*KEYS, "lineage_id", "group_size")}
+        info["selected"] = g.get("selected", False)
+        info["filter"] = {
+            k: g["filter"].get(k)
+            for k in (
+                "group_uid",
+                "config_id",
+                "policy_snapshot_sha256",
+                "infrastructure_ok",
+                "usable",
+                "native_outcomes",
+                "native_successes",
+            )
+        }
+        info["episodes"] = [
+            {
+                **{k: e[k] for k in DRAW_KEYS},
+                "native_close_completed": e.get("native_close_completed"),
+            }
+            for e in sorted(g["episodes"], key=lambda e: e["sample_index"])
+        ]
+        rows.append(info)
+    previous = state["inherited_sampler_history"]
+    return {
+        **{
+            k: state[k]
+            for k in (
+                "schema",
+                "lineage_id",
+                "initial_checkpoint_sha256",
+                "policy_snapshot_sha256",
+                "suite_targets",
+                "group_size",
+                "old_episode_gradient_or_rng_state_imported",
+            )
+        },
+        "inherited_sampler_history": {
+            k: previous[k]
+            for k in ("prior_episodes_reused", "source_policy_snapshot_sha256")
+        },
+        "groups": rows,
+    }
+
+
+def collection(state, *, lineage, step, checkpoint, policy, prior_policy):
+    """Validate a successor snapshot against the sampled checkpoint and prior sampler."""
+    state = compact(state)
+    prior = state["inherited_sampler_history"]
+    need(
+        type(step) is int
+        and step >= 0
+        and isinstance(lineage, str)
+        and lineage
+        and all(
+            re.fullmatch("[0-9a-f]{64}", h) for h in (checkpoint, policy, prior_policy)
+        )
+        and state["schema"] == "pear.successor_collection_state.v1"
+        and state["lineage_id"] == lineage
+        and state["group_size"] == 8
+        and state["suite_targets"] == TARGETS
+        and state["initial_checkpoint_sha256"] == checkpoint
+        and state["policy_snapshot_sha256"] == policy
+        and state["old_episode_gradient_or_rng_state_imported"] is False
+        and prior["prior_episodes_reused"] is False
+        and prior["source_policy_snapshot_sha256"] == prior_policy,
+        "Observed collection crossed the checkpoint or prior sampler boundary",
+    )
+    groups, ids, selected, usable = {}, set(), Counter(), Counter()
+    for group in state["groups"]:
+        uid, suite, config, policy = (group[k] for k in KEYS)
+        need(
+            uid.startswith(f"{lineage}-policy{step:06d}-")
+            and uid not in groups
+            and suite in TARGETS
+            and group["lineage_id"] == lineage
+            and group["group_size"] == 8
+            and type(group["selected"]) is bool
+            and isinstance(config, str)
+            and config
+            and policy == state["policy_snapshot_sha256"]
+            and len(group["episodes"]) == 8,
+            "Unexpected successor group",
+        )
+        outcomes = []
+        for index, episode in enumerate(group["episodes"]):
+            eid = episode["episode_id"]
+            need(
+                isinstance(eid, str)
+                and eid
+                and eid not in ids
+                and type(episode["sample_index"]) is int
+                and episode["sample_index"] == index
+                and episode["sampled_policy_episode"] is True
+                and episode["diagnostic_only"] is episode["qualification_only"] is False
+                and all(episode[k] == group[k] for k in KEYS),
+                "Foreign, repeated or diagnostic draw",
+            )
+            ids.add(eid)
+            reward = episode["native_reward"]
+            if episode["status"] == "native_complete":
+                need(
+                    episode["native_close_completed"] is True
+                    and number(reward)
+                    and reward in (0, 1),
+                    "An original native binary reward is required",
+                )
+                outcomes.append(int(reward))
+            else:
+                need(
+                    episode["status"] == "infrastructure_error" and reward is None,
+                    "Invalid ungraded draw",
+                )
+        verdict = group["filter"]
+        healthy, eligible = verdict["infrastructure_ok"], verdict["usable"]
+        need(
+            type(healthy) is bool
+            and type(eligible) is bool
+            and all(
+                verdict[k] == group[k]
+                for k in ("group_uid", "config_id", "policy_snapshot_sha256")
+            )
+            and (
+                not healthy
+                or (
+                    len(outcomes) == 8
+                    and outcomes == verdict["native_outcomes"]
+                    and sum(outcomes) == verdict["native_successes"]
+                )
+            )
+            and eligible == (healthy and len(set(outcomes)) > 1)
+            and (not group["selected"] or eligible),
+            "Native filter and admission disagree",
+        )
+        selected[suite] += int(group["selected"])
+        usable[suite] += int(eligible)
+
+        groups[uid] = dict(
+            suite=suite,
+            graded=len(outcomes),
+            successes=sum(outcomes),
+            admitted=group["selected"],
+        )
+    need(
+        all(usable[k] <= n for k, n in TARGETS.items())
+        and (not sum(selected.values()) or selected == TARGETS),
+        "Admitted cohort must preserve the complete 56 plus 8 selection",
+    )
+
+    suites = {}
+    for key, target in TARGETS.items():
+        rows = [v for v in groups.values() if v["suite"] == key]
+        suites[key] = dict(summary(rows, key), usable=usable[key], target=target)
+    return dict(
+        sampled_checkpoint=step,
+        by_suite=suites,
+        total=dict(
+            summary(list(groups.values()), "all"),
+            usable=sum(usable.values()),
+            target=sum(TARGETS.values()),
+        ),
+    )

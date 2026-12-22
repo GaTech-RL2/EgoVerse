@@ -1,0 +1,205 @@
+"""Pack all 512 untruncated histories for a 16-batch WORLD32 update.
+
+The bounds estimate the variable token charge plus the fixed per-host
+reservation. They do not authorize an allocation or measure memory usage.
+"""
+
+GIB = 1 << 30
+NODE_LIMIT = 1152 * GIB
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def variable_bytes(tokens):
+    need(type(tokens) is int and 0 < tokens <= 256000, "complete Qwen4 input length")
+    return tokens * (655360 + 524288) + ((tokens + 63) // 64) * 34603008
+
+
+def node_peak(lengths):
+    need(len(lengths) == 8, "one rank per GPU")
+    return (
+        sum(map(variable_bytes, lengths))
+        + (24 + 32 + 8 + 64) * GIB
+        + 8 * 248320 * 2048 * 4
+    )
+
+
+def _first_fit_packing(lengths):
+    """All 512 original ordinals, eight per host and four hosts per synchronous batch."""
+    need(len(lengths) == 512, "full fresh cohort")
+    pending = sorted(range(len(lengths)), key=lambda i: (-lengths[i], i))
+    ordered = []
+    while pending:
+        block = []
+        for slot in range(8):
+            needed = 7 - slot
+            cheapest = pending[-needed:] if needed else []
+            trial = block + [pending[0]] + cheapest
+            i = pending.pop(
+                0 if node_peak([lengths[j] for j in trial]) <= NODE_LIMIT else -1
+            )
+            block.append(i)
+        need(
+            node_peak([lengths[i] for i in block]) <= NODE_LIMIT,
+            "cannot place without exceeding planning budget",
+        )
+        ordered += block
+    need(sorted(ordered) == list(range(512)), "original ordinal permutation")
+    return ordered
+
+
+def _rebalance_host_order(lengths, charges):
+    fixed = node_peak([1] * 8) - 8 * variable_bytes(1)
+    budget = NODE_LIMIT - fixed
+    need(
+        sum(charges) <= 64 * budget,
+        "cannot fit total host charge without exceeding planning budget",
+    )
+    seq = sorted(range(512), key=lambda i: (-charges[i], i))
+    bins = [[] for _ in range(64)]
+    loads = [0] * 64
+    # One ordinal per host per stripe. Reassign the next stripe to the lightest hosts first.
+    for offset in range(0, 512, 64):
+        for h, i in zip(
+            sorted(range(64), key=lambda k: (loads[k], k)),
+            seq[offset : offset + 64],
+            strict=True,
+        ):
+            bins[h].append(i)
+            loads[h] += charges[i]
+    # An accepted exchange strictly reduces the sum of squared host loads.
+    for _ in range(512):
+        if max(loads) <= budget:
+            break
+        high = loads.index(max(loads))
+        best = None
+        for low in sorted(range(64), key=lambda k: (loads[k], k)):
+            gap = loads[high] - loads[low]
+            if gap <= 0:
+                break
+            for i, x in enumerate(bins[high]):
+                for j, y in enumerate(bins[low]):
+                    diff = charges[x] - charges[y]
+                    if 0 < diff < gap:
+                        candidate = (
+                            max(loads[high] - diff, loads[low] + diff),
+                            -diff * (gap - diff),
+                            low,
+                            i,
+                            j,
+                            diff,
+                        )
+                        if best is None or candidate < best:
+                            best = candidate
+        if best is None:
+            break
+        _, _, low, i, j, diff = best
+        bins[high][i], bins[low][j] = bins[low][j], bins[high][i]
+        loads[high] -= diff
+        loads[low] += diff
+    for row in bins:
+        row.sort(key=lambda k: (-lengths[k], k))
+    bins.sort(key=lambda row: (-lengths[row[0]], row[0]))
+    return [i for row in bins for i in row]
+
+
+def _cluster_if_no_regression(lengths, charges, fallback):
+    # At each slot, choose the largest remaining item that leaves room for
+    # the shortest remaining fillers. If a row cannot be finished, use the
+    # existing balanced order. Neither the memory cap nor a length changes.
+    from bisect import bisect_right
+
+    peak = max(sum(charges[i] for i in fallback[k : k + 8]) for k in range(0, 512, 8))
+    available = sorted((charge, -i) for i, charge in enumerate(charges))
+    rows = []
+    for _ in range(64):
+        remaining = peak
+        row = []
+        for need_left in range(7, -1, -1):
+            reserve = sum(c for c, _ in available[:need_left])
+            idx = bisect_right(available, (remaining - reserve, 0)) - 1
+            if idx < need_left:
+                return fallback
+            charge, neg_i = available.pop(idx)
+            row.append(-neg_i)
+            remaining -= charge
+        rows.append(sorted(row, key=lambda i: (-lengths[i], i)))
+    rows.sort(key=lambda row: (-lengths[row[0]], row[0]))
+    candidate = [i for row in rows for i in row]
+
+    def slowest(order):
+        return [max(lengths[i] for i in order[k : k + 32]) for k in range(0, 512, 32)]
+
+    before, after = slowest(fallback), slowest(candidate)
+    if sum(after) >= sum(before) or any(
+        a > b for a, b in zip(after, before, strict=True)
+    ):
+        return fallback
+    return candidate
+
+
+def packing(lengths):
+    """Return a permutation in batch, host, then rank order. Raise on overflow."""
+    need(len(lengths) == 512, "full fresh cohort")
+    charges = [variable_bytes(n) for n in lengths]
+    try:
+        result = _first_fit_packing(lengths)
+    except ValueError as exc:
+        if exc.args != ("cannot place without exceeding planning budget",):
+            raise
+        result = _rebalance_host_order(lengths, charges)
+        need(
+            all(type(i) is int for i in result) and sorted(result) == list(range(512)),
+            "balanced ordinal permutation",
+        )
+        stripe_peak = max(
+            node_peak([lengths[i] for i in result[k : k + 8]]) for k in range(0, 512, 8)
+        )
+        need(
+            stripe_peak <= NODE_LIMIT, "cannot place without exceeding planning budget"
+        )
+        earlier = [
+            max(lengths[i] for i in result[k : k + 32]) for k in range(0, 512, 32)
+        ]
+        result = _cluster_if_no_regression(lengths, charges, result)
+        need(
+            all(type(i) is int for i in result) and sorted(result) == list(range(512)),
+            "clustered ordinal permutation",
+        )
+        need(
+            all(
+                node_peak([lengths[i] for i in result[k : k + 8]]) <= stripe_peak
+                for k in range(0, 512, 8)
+            ),
+            "higher peak host charge",
+        )
+        need(
+            all(
+                max(lengths[i] for i in result[k : k + 32]) <= bound
+                for k, bound in zip(range(0, 512, 32), earlier, strict=True)
+            ),
+            "longer synchronized batch",
+        )
+    need(
+        all(type(i) is int for i in result) and sorted(result) == list(range(512)),
+        "original ordinal permutation",
+    )
+    need(
+        max(lengths[i] for i in result[:32]) == max(lengths),
+        "longest history missing from first batch",
+    )
+    peaks = [
+        node_peak([lengths[i] for i in result[k : k + 8]]) for k in range(0, 512, 8)
+    ]
+    need(
+        len(peaks) == 64 and max(peaks) <= NODE_LIMIT,
+        "cannot place without exceeding planning budget",
+    )
+    need(
+        sum(peaks) == sum(charges) + 64 * (node_peak([1] * 8) - 8 * variable_bytes(1)),
+        "changed total host charge",
+    )
+    return result
