@@ -60,3 +60,29 @@ python -m pytest -q tests/unit/test_pear_gspo_sequence.py tests/unit/test_pear_r
 ```
 
 The tests use synthetic tensors and metadata. The loss checks require PyTorch. No saved episodes, model weights, deployment bindings, or split files are needed for the tests. Actual distributed parity, throughput, host memory and independent evaluation require separate run evidence.
+
+## Independent success-rate review
+
+For a saved collector capture, use the local observer with an independently supplied binding.
+
+```sh
+python -m reproductions.leact.tracking.pear_training_sr capture.json binding.json
+```
+
+The binding holds `archive_sha256`, the original `request` (including the policy, checkpoint and state URI), and the sampling `step`. Optional `history` entries use the previously verified dashboard policy groups. Supply the corresponding trusted digests in `policies`, keyed by decimal step strings. The observer checks the capture, bounded inner state, policy identity, eight distinct draws per closed group, and native verdicts before reporting aggregate counts. It never follows a URI. Keep the input capture and binding private.
+
+Compare LIBERO and reasoning separately. Compare all graded training draws with the usable subset before interpreting a change. The historical comparison sorts closed groups by observation time, takes a prefix the size of the current sample when available, and reports the number of shared configuration IDs. Resets, task mix and assignment timing can differ. A change in this rate alone cannot establish generalization.
+
+### Matched CP10–14 handoff
+
+1. Start with the verified CP7 predecessor. Pass the seven ordered CP8–14 records and their observations to `tracking.pear_matched_libero.matched_chain` with the expected lineage, model revision, recipe and checkpoint digests. Each observation needs the original journal and the bound commit, serving, ACK, policy, checkpoint and durable records. The five returned entries establish release lineage only.
+2. Keep all 300 reserved resets and their scene aliases out of training. Use the fixed panel of 297 unique scenes across 30 tasks. Preserve configuration, scene, task, seed namespace, per-turn seed derivation, public observation format, action prompt, parser and native verifier. Evaluate once per reset. A registered policy, a ready worker and an independent benchmark result each carry zero LIBERO grade credit.
+3. Before comparing grades, independently join each checkpoint and serving ACK with its evaluation intent, reset configuration, model response, native close and final report. Verify the same split and one original grade per reset. Report missing or infrastructure outcomes separately. Keep both panels incomplete for paired analysis until every grade exists.
+4. Give `paired(split_bytes, baseline, candidate)` the pinned split bytes and two verified mappings from reset ID to integer binary reward. It reports gains, losses, retained successes, shared failures, raw change in percentage points and the exact two-sided binomial test over discordant pairs. Report the 30-task mean from `fixed_evaluation` separately. A large p-value cannot establish equivalence.
+5. Investigate shifts in task frequency, sequence lengths, termination and parser errors, selection bias, stale serving identities and actual optimizer changes separately. Keep held-out grades and trajectories outside learner inputs and sampler decisions.
+
+These checks have no allocation, worker, publishing or training entry point. The independent reviewer needs the private evidence bundle and its original digests to draw conclusions about a real run. Only source and synthetic tests are included here.
+
+```sh
+python -m pytest -q tests/unit/test_pear_training_sr.py tests/unit/test_pear_matched_libero.py
+```
