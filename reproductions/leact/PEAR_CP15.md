@@ -2,7 +2,7 @@
 
 The code here preserves the complete-episode objective, packing, rollout experiments and checkpoint reporting used in the CP14 to CP15 transition. All entry points operate on caller-supplied inputs. They do not contact workers, start a job, change a sampler, restore a model, or step an optimizer.
 
-The companion gr00t-vlm commit `79ef8d05e1d75639d10b02b1c1a79e6379dc34a8` contains the opt-in learner and collector source transforms under `groot/vlm/projects/embodied_agent/rl/pear_qwen4/cp15`. Neither repository needs the other to run its synthetic tests.
+The companion gr00t-vlm commit `5a0581ec142a57ee53e05a028b50577cb9f57cf2` contains the opt-in learner and collector source transforms and continuation checks under `groot/vlm/projects/embodied_agent/rl/pear_qwen4/cp15`. Neither repository needs the other to run its synthetic tests.
 
 ## Training
 
@@ -76,6 +76,9 @@ Compare LIBERO and reasoning separately. Compare all graded training draws with 
 ### Matched CP10–14 handoff
 
 1. Start with the verified CP7 predecessor. Pass the seven ordered CP8–14 records and their observations to `tracking.pear_matched_libero.matched_chain` with the expected lineage, model revision, recipe and checkpoint digests. Each observation needs the original journal and the bound commit, serving, ACK, policy, checkpoint and durable records. The five returned entries establish release lineage only.
+
+   For each target, use `tracking.pear_matched_libero.export_metadata` with the private result of `release`. Supply the `export`, `bundle` and `proposal` inline gzip records, independently trusted `export_reference` and `config_sha256`, original `config` and `members` JSON bytes, and `sources` keyed by filename. The check authenticates the ten exporter source files against the configuration and compares the export metadata with the released checkpoint, serving identity, factor counts and sampling settings. It does not execute the exporter, load weights or verify physical tensor contents.
+
 2. Keep all 300 reserved resets and their scene aliases out of training. Use the fixed panel of 297 unique scenes across 30 tasks. Preserve configuration, scene, task, seed namespace, per-turn seed derivation, public observation format, action prompt, parser and native verifier. Evaluate once per reset. A registered policy, a ready worker and an independent benchmark result each carry zero LIBERO grade credit.
 3. Before comparing grades, independently join each checkpoint and serving ACK with its evaluation intent, reset configuration, model response, native close and final report. Verify the same split and one original grade per reset. Report missing or infrastructure outcomes separately. Keep both panels incomplete for paired analysis until every grade exists.
 4. Give `paired(split_bytes, baseline, candidate)` the pinned split bytes and two verified mappings from reset ID to integer binary reward. It reports gains, losses, retained successes, shared failures, raw change in percentage points and the exact two-sided binomial test over discordant pairs. Report the 30-task mean from `fixed_evaluation` separately. A large p-value cannot establish equivalence.

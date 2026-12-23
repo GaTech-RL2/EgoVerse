@@ -218,3 +218,160 @@ def test_wrong_ancestry_or_qualification(doc, key, value):
     )
     with pytest.raises(ValueError):
         m.matched_chain(**packet)
+
+
+def export_packet(step=14, *, changes=None):
+    def encode(value):
+        return json.dumps(value, sort_keys=True).encode()
+
+    def digest(content):
+        return sha256(content).hexdigest()
+
+    records = {}
+
+    def put(name, **value):
+        raw = encode({**value, **(changes or {}).get(name, {})})
+        ref = dict(uri=name, bytes=len(raw), sha256=digest(raw))
+        records[name] = dict(
+            reference=ref, gzip=base64.b64encode(gzip.compress(raw)).decode()
+        )
+        return ref
+
+    # Source bytes are for integrity checks only. Even the entry must never be imported.
+    sources = {f"member_{i}.py": str(i).encode() for i in range(9)}
+    sources[f"prepare_cp{step}.py"] = b"raise RuntimeError('unexpected execution')"
+    members = encode({k: digest(v) for k, v in sources.items()})
+    config = encode(dict(members=digest(members)))
+    fingerprint = digest(b"test")
+    cp = {"sha256": digest(b"checkpoint"), "bytes": 10, "uri": "candidate"}
+    bundle = put(
+        "bundle",
+        logical_step=step,
+        source_checkpoint_reference=cp,
+        inference_fingerprint_sha256=fingerprint,
+        qualification_only=False,
+        merge_performed=False,
+        dtype_cast_performed=False,
+        optimizer_moments_exported=False,
+        tensor_count=1160,
+        total_elements=7_551_303_680,
+    )
+    common = dict(
+        checkpoint_reference=cp,
+        inference_fingerprint_sha256=fingerprint,
+        inference_bundle_reference=bundle,
+    )
+    proposal = put(
+        "proposal",
+        **common,
+        logical_step=step,
+        served_model="example",
+        episodes_per_optimizer_update=512,
+        server_context_tokens=256000,
+        sampler_top_k=128,
+        qualification_only=False,
+        execution_enabled=False,
+        ACK_emitted=False,
+    )
+    export = put(
+        "export",
+        **common,
+        model_step=step,
+        config=digest(config),
+        proposal_reference=proposal,
+        inverse=dict(named=1160, lossless_FP32=True),
+        expert=dict(full_factors=1160),
+        model_calls=0,
+        optimizer_calls=0,
+        policy_published=False,
+        serving_ACK=False,
+        training_enabled=False,
+        server_started=False,
+    )
+    return dict(
+        released=dict(
+            step=step,
+            scope="GSPO",
+            fingerprint=fingerprint,
+            inference_bundle=bundle,
+            checkpoint=cp,
+            served_id="example",
+        ),
+        records=records,
+        export_reference=export,
+        config_sha256=digest(config),
+        config=config,
+        members=members,
+        sources=sources,
+    )
+
+
+@pytest.mark.parametrize("step", range(10, 15))
+def test_export_projection_only(step):
+    assert m.export_metadata(**export_packet(step)) == dict(
+        checkpoint=step,
+        source_files=10,
+        named_factors=1160,
+    )
+
+
+@pytest.mark.parametrize(
+    "kind,key,value",
+    [
+        ("export", "model_step", 13),
+        ("export", "inverse", dict(named=1160, lossless_FP32=False)),
+        ("export", "expert", dict(full_factors=380)),
+        ("export", "config", "unrelated"),
+        ("export", "training_enabled", True),
+        ("export", "optimizer_calls", 1),
+        ("export", "serving_ACK", True),
+        ("bundle", "total_elements", 1),
+        ("bundle", "source_checkpoint_reference", {}),
+        ("bundle", "optimizer_moments_exported", True),
+        ("bundle", "dtype_cast_performed", True),
+        ("bundle", "merge_performed", True),
+        ("bundle", "qualification_only", True),
+        ("proposal", "inference_fingerprint_sha256", "0" * 64),
+        ("proposal", "inference_bundle_reference", {}),
+        ("proposal", "served_model", "other"),
+        ("proposal", "sampler_top_k", 64),
+        ("proposal", "execution_enabled", True),
+    ],
+)
+def test_unqualified_exports_rejected_even_if_resealed(kind, key, value):
+    with pytest.raises(ValueError):
+        m.export_metadata(**export_packet(changes={kind: {key: value}}))
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "config",
+        "members",
+        "source",
+        "extra",
+        "missing",
+        "pin",
+        "export",
+        "bundle",
+        "proposal",
+    ],
+)
+def test_export_inputs_remain_bound(kind):
+    packet = export_packet()
+    if kind in ("config", "members"):
+        packet[kind] += b" "
+    elif kind == "source":
+        packet["sources"]["prepare_cp14.py"] += b" "
+    elif kind == "extra":
+        packet["sources"]["unlisted.py"] = b""
+    elif kind == "missing":
+        del packet["sources"]["member_0.py"]
+    elif kind == "pin":
+        packet["export_reference"] = {**packet["export_reference"], "uri": "different"}
+    else:
+        packet["records"][kind]["gzip"] = base64.b64encode(
+            gzip.compress(b"{}")
+        ).decode()
+    with pytest.raises(ValueError):
+        m.export_metadata(**packet)
