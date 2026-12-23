@@ -179,6 +179,140 @@ def report(raw, *, archive_sha256, request, step, history=(), policies=None):
     )
 
 
+def _event_prefix(state):
+    """Check dispatch and finish identities in the original unselected prefix."""
+    groups = state["groups"]
+    seen, finished = set(), set()
+    for index, event in enumerate(state["events"]):
+        uid = event["group_uid"]
+        need(type(uid) is str and uid and uid in groups, "unknown group in event log")
+        group = groups[uid]
+        if event["event"] == "finish":
+            need(uid in seen and uid not in finished, "unexpected finish")
+            finished.add(uid)
+        else:
+            need(
+                event["event"] == "dispatch"
+                and uid not in seen
+                and group["group_uid"] == uid
+                and type(group["dispatch_index"])
+                is type(group["routing_dispatch_ordinal"])
+                is int
+                and group["dispatch_index"] == index
+                and group["routing_dispatch_ordinal"] == len(seen),
+                "unexpected dispatch",
+            )
+            seen.add(uid)
+    need(
+        seen == groups.keys()
+        and all(
+            g["status"] == ("complete" if uid in finished else "inflight")
+            and not g.get("selected", False)
+            and (uid in finished or not g.get("episodes"))
+            for uid, g in groups.items()
+        ),
+        "group status disagrees with event log",
+    )
+    return finished
+
+
+def first_completion(before, after, *, prior_episode_ids, prior_ids_sha256):
+    """Verify one usable, mixed-outcome LIBERO finish and its same-slot refill.
+
+    The caller authenticates both captures, their order and the original
+    assignments, and supplies an independent digest of sorted historical
+    episode IDs. Only aggregate counts leave this check.
+    """
+    from ..cluster.efe_pear_rollout_replay import dispatch_key
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+
+    identity = ("lineage_id", "initial_checkpoint_sha256", "policy_snapshot_sha256")
+    need(
+        all(
+            type(before[k]) is str and before[k] and before[k] == after[k]
+            for k in identity
+        )
+        and before["old_episode_gradient_or_rng_state_imported"]
+        is after["old_episode_gradient_or_rng_state_imported"]
+        is False,
+        "different collection or imported state",
+    )
+    old, new = before["groups"], after["groups"]
+    events, updated = before["events"], after["events"]
+    need(
+        len(updated) == len(events) + 2
+        and canonical(updated[:-2]) == canonical(events)
+        and [e["event"] for e in updated[-2:]] == ["finish", "dispatch"],
+        "expected an intact event prefix, one finish and one dispatch",
+    )
+    done, added = (e["group_uid"] for e in updated[-2:])
+    need(
+        done in old
+        and added not in old
+        and new.keys() == old.keys() | {added}
+        and all(canonical(g) == canonical(new[k]) for k, g in old.items() if k != done),
+        "another assignment changed",
+    )
+    finished = _event_prefix(before)
+    need(
+        _event_prefix(after) == finished | {done} and done not in finished,
+        "not a fresh finish",
+    )
+    policy = before["policy_snapshot_sha256"]
+    original, closed, refill = old[done], new[done], new[added]
+    slot = original["rollout_route"]["slot"]
+    need(
+        type(slot) is str
+        and slot
+        and dispatch_key(original) == dispatch_key(closed)
+        and closed["serving_registry_reference"] == refill["serving_registry_reference"]
+        and closed["family"] == refill["family"] == "manipulation"
+        and canonical(original["sampling"]) == canonical(closed["sampling"])
+        and all(
+            g["suite"] == LIB
+            and g["lineage_id"] == before["lineage_id"]
+            and g["policy_snapshot_sha256"] == policy
+            and g["rollout_route"]["slot"] == slot
+            and g["rollout_route"]["group_uid"] == g["group_uid"]
+            and g["rollout_route"]["policy_snapshot_sha256"] == policy
+            and g["rollout_route"]["serving_registry_reference"]
+            == g["serving_registry_reference"]
+            and type(g["group_size"]) is int
+            and g["group_size"] == 8
+            and g["sampling"]["old_episodes_reused"] is False
+            for g in (closed, refill)
+        ),
+        "changed assignment, policy or refill slot",
+    )
+    need(
+        isinstance(prior_episode_ids, (list, tuple, set, frozenset)),
+        "episode roster required",
+    )
+    ids = set(prior_episode_ids)
+    need(
+        len(ids) == len(prior_episode_ids)
+        and all(type(uid) is str and uid for uid in ids)
+        and sha256(canonical(sorted(ids)).encode()).hexdigest() == prior_ids_sha256,
+        "invalid prior episode roster",
+    )
+    for uid in finished:
+        _native(old[uid], policy, ids)
+    result = _native(closed, policy, ids)
+    need(
+        result["usable"]
+        and all(e["sampled_policy_episode"] is True for e in closed["episodes"]),
+        "new group must have eight usable native draws",
+    )
+    return dict(
+        preserved_events=len(events),
+        preserved_episodes=8 * len(finished),
+        prior_episodes_checked=len(prior_episode_ids),
+        **rate([result]),
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)

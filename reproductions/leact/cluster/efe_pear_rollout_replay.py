@@ -659,3 +659,89 @@ def turnover_bounds(streams):
         free_lane_share_min=totals["free_lane_seconds_min"] / (WIDTH * duration),
         free_lane_share_max=totals["free_lane_seconds_max"] / (WIDTH * duration),
     )
+
+
+def _initial_intervals(samples, groups, outstanding):
+    """Yield intervals on one clock while the original groups only lose leases."""
+    capacity = SIZE * len(groups)
+    previous = None
+    for row in samples:
+        require(
+            isinstance(row, Occupancy)
+            and type(row.at) in (int, float)
+            and math.isfinite(row.at)
+            and type(row.assignments) is type(row.outstanding) is int
+            and row.assignments == len(groups)
+            and row.outstanding == outstanding
+            and row.waiting == row.unleased == 0
+            and type(row.waiting) is type(row.unleased) is int
+            and isinstance(row.leased, frozenset)
+            and type(row.released) is int
+            and row.released == capacity - len(row.leased)
+            and all(
+                type(key) is tuple
+                and len(key) == 2
+                and key[0] in groups
+                and type(key[1]) is int
+                and 0 <= key[1] < SIZE
+                for key in row.leased
+            ),
+            "inconsistent initial assignments or releases",
+        )
+        if previous is not None:
+            dt = row.at - previous.at
+            require(
+                dt > 0 and math.isfinite(dt) and row.leased <= previous.leased,
+                "clock regression or new lease before first completion",
+            )
+            yield previous, row, dt
+        previous = row
+
+
+def _room_for_group(row):
+    # Two draws must fit on each of the four replicas.
+    return (
+        len({k for k, _ in row.leased}) == 2
+        and max(Counter(i % 4 for _, i in row.leased).values()) <= 2
+    )
+
+
+def initial_window_bounds(assignments, workers, peers):
+    """Measure the two-group tail before the first replacement on separate clocks.
+
+    The caller authenticates the fixed group-to-slot mapping and the fleet
+    and peer Occupancy samples for one owner and policy. Counters start at
+    the initial assignments. No scheduling or throughput claim follows.
+    """
+    slots = set(peers)
+    require(
+        slots
+        and slots <= set(HOSTS[1:])
+        and all(type(uid) is str and uid for uid in assignments)
+        and Counter(assignments.values()) == {s: 2 for s in slots | {"primary"}},
+        "expected two distinct assignments per slot",
+    )
+    count = len(assignments)
+    elapsed = lower = upper = 0.0
+    for left, right, dt in _initial_intervals(workers, assignments, count):
+        elapsed += dt
+        lower += left.released * dt
+        upper += right.released * dt
+    budget = elapsed * count * SIZE
+    require(0 < budget and math.isfinite(budget), "invalid worker interval")
+    fit = {}
+    for slot, stream in peers.items():
+        local = {uid for uid, owner in assignments.items() if owner == slot}
+        seconds = duration = 0.0
+        for left, right, dt in _initial_intervals(stream, local, count):
+            duration += dt
+            if _room_for_group(left) and _room_for_group(right):
+                seconds += dt
+        require(0 < duration and math.isfinite(duration), "invalid peer interval")
+        fit[slot] = seconds
+    return dict(
+        worker_seconds=elapsed,
+        free_lane_share_min=lower / budget,
+        free_lane_share_max=upper / budget,
+        peer_fit_seconds_min=fit,
+    )

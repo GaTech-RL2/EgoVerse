@@ -18,6 +18,12 @@ Use `original_head` to check publisher receipts and generated spans against the 
 
 `authorize_mirror` defaults to disabled. An explicit experiment checks the next assignment against a separately supplied `Scope`, the owner and a simultaneous local release ledger. A successful result is the string `simulate`. It supplies no dispatch authority.
 
+### Before the first replacement
+
+Use `cluster.efe_pear_rollout_replay.initial_window_bounds(assignments, workers, peers)` only while the initial two groups per slot stay assigned. Authenticate the original assignments, owner, policy and observations independently. Map each opaque group ID to a logical slot such as `primary` or `peer1`. Provide one time-ordered fleet sequence of `Occupancy` samples in `workers` and a separate sequence for each non-primary slot in `peers`.
+
+Count assignments and durable releases within this initial set. Fleet samples cover all slots, while each peer counts only its own draws. Every sample uses the same fleet-wide outstanding group count. Every draw must be leased or durably released. Earlier and later release counts bound the fraction of free worker time. Each peer’s separate clock gives a lower bound on seconds with room for a whole group across all four replicas. These times can overlap. They measure observed capacity only and give no dispatch authority or estimate of throughput.
+
 ### Observed capacity after the first replacement
 
 Use `cluster.efe_pear_rollout_replay.turnover_bounds` with a mapping from logical peer slot to time-ordered `Occupancy` samples. Verify a single owner, policy, common clock and two-group operating limit for each stream before supplying it. A sample carries cumulative assignments and durable releases for that peer, the set of leased group and draw pairs, fleet-wide outstanding groups, and any waiting or unleased counts. The first two assignments and the interval to the first visible replacement are excluded.
@@ -81,6 +87,12 @@ python -m reproductions.leact.tracking.pear_training_sr capture.json binding.jso
 The binding holds `archive_sha256`, the original `request` (including the policy, checkpoint and state URI), and the sampling `step`. Optional `history` entries use the previously verified dashboard policy groups. Supply the corresponding trusted digests in `policies`, keyed by decimal step strings. The observer checks the capture, bounded inner state, policy identity, eight distinct draws per closed group, and native verdicts before reporting aggregate counts. It never follows a URI. Keep the input capture and binding private.
 
 Compare LIBERO and reasoning separately. Compare all graded training draws with the usable subset before interpreting a change. The historical comparison sorts closed groups by observation time, takes a prefix the size of the current sample when available, and reports the number of shared configuration IDs. Resets, task mix and assignment timing can differ. A change in this rate alone cannot establish generalization.
+
+### First usable group after recovery
+
+`tracking.pear_training_sr.first_completion(before, after, prior_episode_ids=ids, prior_ids_sha256=digest)` checks the specific case of a usable LIBERO group with both successes and failures, followed by one ordinary dispatch to the same slot. Authenticate both captures with `observe` and independently check their order, owner and original assignments. Pass the decoded states, the prior episode IDs from earlier policies and an independently trusted SHA-256 digest of `json.dumps(sorted(ids)).encode()`.
+
+The event prefix and unrelated groups must stay intact. The eight new native draws must be distinct from one another, the baseline and earlier policies. The result contains counts and a success rate for this group only. It cannot establish cohort readiness or a policy-wide rate. Use the single-capture report for other outcomes.
 
 ### Matched CP10–14 handoff
 

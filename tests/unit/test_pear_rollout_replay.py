@@ -489,3 +489,97 @@ def test_incomplete_final_sample_cannot_exceed_cumulative_group_count():
     ]
     with pytest.raises(ValueError, match="impossible replica occupancy"):
         g.turnover_bounds({"peer1": rows})
+
+
+def initial():
+    slots = {"A": "primary", "B": "primary", "C": "peer1", "D": "peer1"}
+
+    def fleet(at, size):
+        indices = (0, 1, 4, 5, 2, 3, 6, 7)[:size]
+        leased = frozenset((uid, i) for uid in slots for i in indices)
+        return g.Occupancy(at, 4, 32 - len(leased), leased, 4)
+
+    def peer(at, indices):
+        return sample(
+            at,
+            assigned=2,
+            groups=("C", "D"),
+            first=indices,
+            second=indices,
+            outstanding=4,
+        )
+
+    workers = [fleet(0, 8), fleet(2, 4), fleet(8, 2)]
+    # Eight free on the first pulse, but the two active replicas are full.
+    pulses = [peer(100, (0, 1, 4, 5)), peer(105, (0, 1)), peer(109, (1,))]
+    return slots, workers, {"peer1": pulses}
+
+
+def test_observe_initial_releases_on_independent_clocks():
+    slots, workers, peers = initial()
+    original = deepcopy((slots, workers, peers))
+    result = g.initial_window_bounds(slots, workers, peers)
+    assert (slots, workers, peers) == original
+    assert result == dict(
+        worker_seconds=8,
+        free_lane_share_min=16 * 6 / (32 * 8),
+        free_lane_share_max=(16 * 2 + 24 * 6) / (32 * 8),
+        peer_fit_seconds_min={"peer1": 4},
+    )
+    with pytest.raises(ValueError, match="after the initial"):
+        g.turnover_bounds(peers)
+
+
+def test_initial_peers_keep_their_own_elapsed_seconds():
+    slots, workers, peers = initial()
+    slots.update(E="peer2", F="peer2")
+    # The fleet clock and both pulse clocks have different origins and spacing.
+    fleet = [
+        g.Occupancy(row.at, 6, row.released + 14, row.leased | {("E", 0), ("F", 1)}, 6)
+        for row in workers
+    ]
+    peers["peer1"] = [replace(r, outstanding=6) for r in peers["peer1"]]
+    peers["peer2"] = [
+        sample(t, assigned=2, groups=("E", "F"), first=(0,), second=(1,), outstanding=6)
+        for t in (3, 15)
+    ]
+    result = g.initial_window_bounds(slots, fleet, peers)
+    assert result["peer_fit_seconds_min"] == {"peer1": 4, "peer2": 12}
+    assert result["free_lane_share_min"] == (14 * 2 + 30 * 6) / (48 * 8)
+    assert result["free_lane_share_max"] == (30 * 2 + 38 * 6) / (48 * 8)
+
+
+@pytest.mark.parametrize("stream", ["fleet", "peer1"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda r: replace(r, at=float("nan")),
+        lambda r: replace(r, at=0),
+        lambda r: replace(r, released=r.released + 1),
+        lambda r: replace(r, assignments=r.assignments + 1),
+        lambda r: replace(r, outstanding=3),
+        lambda r: replace(r, waiting=1),
+        lambda r: replace(r, unleased=1),
+        lambda r: replace(r, leased=r.leased - {("C", 1)} | {("C", 8)}),
+        lambda r: replace(r, leased=r.leased - {("C", 1)} | {("foreign", 1)}),
+        lambda r: replace(r, leased=r.leased - {("C", 1)} | {("C", 7)}),
+    ],
+)
+def test_initial_window_rejects_clock_debt_and_lease_changes(stream, change):
+    slots, workers, peers = initial()
+    rows = workers if stream == "fleet" else peers[stream]
+    rows[-1] = change(rows[-1])
+    with pytest.raises(ValueError):
+        g.initial_window_bounds(slots, workers, peers)
+
+
+def test_initial_window_requires_every_stream_and_the_same_owners():
+    slots, workers, peers = initial()
+    for streams in ({}, {"peer1": peers["peer1"][:1]}, {"peer2": peers["peer1"]}):
+        with pytest.raises(ValueError):
+            g.initial_window_bounds(slots, workers, streams)
+    with pytest.raises(ValueError):
+        g.initial_window_bounds(slots, workers[:1], peers)
+    slots.update(A="peer1", C="primary")
+    with pytest.raises(ValueError):
+        g.initial_window_bounds(slots, workers, peers)

@@ -165,3 +165,157 @@ def test_no_grades_have_no_rate():
     assert sr.rate([dict(graded=0, successes=0)])["pct"] is None
     with pytest.raises(ValueError):
         sr.rate([dict(graded=2, successes=3)])
+
+
+def completion_states():
+    """Synthetic stand-ins for independently authenticated capture states."""
+    baseline = capture()
+    baseline.update(lineage_id="run", events=[])
+    baseline["groups"].pop("waiting")
+    done = baseline["groups"].pop("one")
+    for uid, row in baseline["groups"].items():
+        row.update(
+            dispatch_index=len(baseline["events"]),
+            routing_dispatch_ordinal=len(baseline["events"]) // 2,
+        )
+        baseline["events"].extend(
+            [dict(event="dispatch", group_uid=uid), dict(event="finish", group_uid=uid)]
+        )
+
+    def dispatch(state, uid):
+        route = dict(
+            slot="primary",
+            group_uid=uid,
+            policy_snapshot_sha256="policy",
+            serving_registry_reference="registry",
+        )
+        state["groups"][uid] = dict(
+            group_uid=uid,
+            config_id="private-" + uid,
+            suite=sr.LIB,
+            status="inflight",
+            dispatch_index=len(state["events"]),
+            routing_dispatch_ordinal=len(state["groups"]),
+            lineage_id="run",
+            policy_snapshot_sha256="policy",
+            group_size=8,
+            rollout_route=route,
+            family="manipulation",
+            scene_sha256="scene-" + uid,
+            serving_registry_reference="registry",
+            sampling=dict(old_episodes_reused=False),
+        )
+        state["events"].append(dict(event="dispatch", group_uid=uid))
+
+    dispatch(baseline, "one")
+    dispatch(baseline, "other-open")
+    advanced = deepcopy(baseline)
+    for episode in done["episodes"]:
+        episode["sampled_policy_episode"] = True
+    advanced["groups"]["one"].update(done)
+    advanced["events"].append(dict(event="finish", group_uid="one"))
+    dispatch(advanced, "next")
+    return baseline, advanced
+
+
+def completion(before, after, prior=("old-b", "old-a"), digest=None):
+    return sr.first_completion(
+        before,
+        after,
+        prior_episode_ids=prior,
+        prior_ids_sha256=digest
+        or sha256(json.dumps(sorted(prior)).encode()).hexdigest(),
+    )
+
+
+def test_first_usable_mixed_group_reports_only_the_fresh_draws():
+    before, after = completion_states()
+    inputs = deepcopy((before, after))
+    assert completion(before, after) == dict(
+        preserved_events=6,
+        preserved_episodes=16,
+        prior_episodes_checked=2,
+        groups=1,
+        successes=1,
+        failures=7,
+        graded=8,
+        ungraded=0,
+        pct=12.5,
+    )
+    assert (before, after) == inputs
+
+
+@pytest.mark.parametrize("outcome", [0, 1])
+def test_first_completion_is_only_for_usable_mixed_outcomes(outcome):
+    before, after = completion_states()
+    for row in after["groups"]["one"]["episodes"]:
+        row.update(native_reward=outcome)
+    with pytest.raises(ValueError):
+        completion(before, after)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda s: s.update(initial_checkpoint_sha256="different"),
+        lambda s: s.update(lineage_id="different"),
+        lambda s: s.update(policy_snapshot_sha256="different"),
+        lambda s: s.update(old_episode_gradient_or_rng_state_imported=True),
+        lambda s: s["events"][0].update(detail=True),
+        lambda s: s["events"][-1].update(event="select"),
+        lambda s: s["events"][-2].update(group_uid="other-open"),
+        lambda s: s["events"].pop(),
+        lambda s: s["groups"]["other-open"].update(status="complete"),
+        lambda s: s["groups"]["two"]["episodes"][0].update(native_reward=1),
+        lambda s: s["groups"]["one"].update(scene_sha256="different"),
+        lambda s: s["groups"]["one"]["sampling"].update(extra=True),
+        lambda s: s["groups"]["one"]["filter"].update(usable=False),
+        lambda s: s["groups"]["one"]["episodes"].pop(),
+        lambda s: s["groups"]["one"]["episodes"][0].update(episode_id="two-0"),
+        lambda s: s["groups"]["one"]["episodes"][0].update(episode_id="one-1"),
+        lambda s: s["groups"]["one"]["episodes"][0].update(
+            native_close_completed=False
+        ),
+        lambda s: s["groups"]["one"]["episodes"][0].update(
+            sampled_policy_episode=False
+        ),
+        lambda s: s["groups"]["next"].update(dispatch_index=42),
+        lambda s: s["groups"]["next"].update(family="other"),
+        lambda s: s["groups"]["next"].update(routing_dispatch_ordinal=1),
+        lambda s: s["groups"]["next"].update(selected=True),
+        lambda s: s["groups"]["next"].update(episodes=[{}]),
+        lambda s: s["groups"]["next"]["sampling"].update(old_episodes_reused=True),
+        lambda s: s["groups"]["next"]["rollout_route"].update(slot="peer1"),
+        lambda s: s["groups"]["next"]["rollout_route"].update(group_uid="one"),
+        lambda s: s["groups"]["next"]["rollout_route"].update(
+            policy_snapshot_sha256="different"
+        ),
+    ],
+)
+def test_invalid_completion_or_refill(change):
+    before, after = completion_states()
+    change(after)
+    with pytest.raises(ValueError):
+        completion(before, after)
+
+
+def test_refill_cannot_switch_serving_identity():
+    before, after = completion_states()
+    new = after["groups"]["next"]
+    for row in (new, new["rollout_route"]):
+        row["serving_registry_reference"] = "another"
+    with pytest.raises(ValueError):
+        completion(before, after)
+
+
+def test_prior_episode_roster_covers_both_states():
+    before, after = completion_states()
+    for prior in (["two-2"], ["one-1"], ["old", "old"]):
+        with pytest.raises(ValueError):
+            completion(before, after, prior)
+    with pytest.raises(ValueError):
+        completion(before, after, digest="f" * 64)
+    for state in (before, after):
+        state["groups"]["two"]["episodes"].pop()
+    with pytest.raises(ValueError):
+        completion(before, after)
