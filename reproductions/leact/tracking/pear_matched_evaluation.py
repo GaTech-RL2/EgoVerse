@@ -1,0 +1,268 @@
+"""Audit matched LIBERO evaluation receipts in memory. Never follow a receipt path."""
+
+import base64
+import json
+import re
+import zlib
+from collections import Counter
+from datetime import datetime, timezone
+from hashlib import sha256
+
+from . import pear_fixed_evaluation as fixed
+from .pear_collection_metrics import need, number
+
+_RECORD_LIMIT = 1 << 20
+_LEDGER_LIMIT = 512 << 10
+
+
+def _digest(data):
+    return sha256(data).hexdigest()
+
+
+def _canonical(value):
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+
+
+def _unique(pairs):
+    value = dict(pairs)
+    need(len(value) == len(pairs), "duplicate object key")
+    return value
+
+
+def _document(data):
+    value = json.loads(data, object_pairs_hook=_unique)
+    need(isinstance(value, dict), "expected an object")
+    _canonical(value)  # Reject non-finite numbers, including overflow in exponents.
+    return value
+
+
+def _checked(text, ref):
+    need(isinstance(text, str) and len(text) < _RECORD_LIMIT, "oversized receipt")
+    data = text.encode()
+    need(
+        type(ref["bytes"]) is int
+        and 0 < len(data) == ref["bytes"] < _RECORD_LIMIT
+        and _digest(data) == ref["sha256"],
+        "receipt length or digest changed",
+    )
+    return _document(data)
+
+
+def _stamp(value):
+    if isinstance(value, str):
+        date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        need(date.tzinfo is not None, "timestamp needs a timezone")
+        value = date.timestamp()
+    need(number(value) and value > 0, "invalid observation time")
+    datetime.fromtimestamp(value, timezone.utc)
+    return value
+
+
+def _unpack(audit):
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    compressed = base64.b64decode(audit["ledger_b64"], validate=True)
+    data = decoder.decompress(compressed, _LEDGER_LIMIT + 1)
+    need(
+        len(data) <= _LEDGER_LIMIT
+        and decoder.eof
+        and not decoder.unused_data
+        and not decoder.unconsumed_tail
+        and _digest(data) == audit["raw_sha256"],
+        "invalid compressed ledger",
+    )
+    return _document(data)
+
+
+def _verify_grades(ledger, members, state, summary):
+    rows = ledger["rows"]
+    need(
+        type(ledger["step"]) is int
+        and ledger["step"] == state["step"]
+        and ledger["policy"] == state["policy"]
+        and ledger["split"] == fixed.SPLIT
+        and isinstance(rows, list)
+        and type(ledger["graded"]) is int
+        and ledger["graded"] == len(rows) == fixed.TOTAL
+        and ledger["checksum"] == state["ledger_sha256"] == _digest(_canonical(rows)),
+        "wrong panel or row digest",
+    )
+    episodes = set()
+    wins = Counter()
+    tokens = 0
+    for row, (config, member) in zip(rows, members.items(), strict=True):
+        uid = row["episode_id"]
+        need(
+            row["config_id"] == config
+            and isinstance(uid, str)
+            and uid.strip()
+            and uid not in episodes
+            and type(row["reward"]) is int
+            and row["reward"] in (0, 1)
+            and type(row["tokens"]) is int
+            and row["tokens"] > 0
+            and re.fullmatch("[0-9a-f]{64}", row["evidence"]),
+            "invalid or repeated native grade",
+        )
+        episodes.add(uid)
+        wins[member["task"]] += row["reward"]
+        tokens += row["tokens"]
+    need(
+        type(ledger["successes"]) is int
+        and sum(wins.values()) == ledger["successes"] == summary["successes"]
+        and all(
+            wins[task] == result["successes"]
+            for task, result in summary["tasks"].items()
+        )
+        and type(summary["generated_tokens"]) is int
+        and tokens == summary["generated_tokens"]
+        and number(ledger["macro_sr"])
+        and ledger["macro_sr"] == summary["macro_sr"],
+        "native grades disagree with the summary",
+    )
+
+
+def _terminal(records, expected, members, state, plan, host):
+    proof = _checked(records["proof"], expected["proof"])
+    audit = _checked(records["audit"], state["audit"])
+    request = audit["audit_request"]
+    summary = host["summary"]
+    encoded = _canonical(summary)
+    need(
+        _canonical(proof["status"]) == _canonical(state)
+        and _digest(_canonical(proof["ledger"]["rows"])) == state["ledger_sha256"]
+        and request["step"] == state["step"]
+        and request["review"] == state["review"]
+        and request["identity"] == plan["host"]
+        and request["birth"] == plan["owner"]["birth"]
+        and request["keeper"] == plan["owner"]["keeper_pid"]
+        and request["manifest"] == plan["manifest"]
+        and request["split"] == fixed.SPLIT
+        and request["summary"] == _digest(encoded)
+        and _digest(encoded + b"\n")
+        == state["terminal_sha256"]
+        == audit["summary"]["sha256"]
+        and host["active"]["phase"] == "complete"
+        and host["active"]["summary"] == audit["summary"]
+        and _canonical(state["summary"]) == encoded
+        and not host["fault"]
+        and not host["keeper"]["error"]
+        and not summary["current"]
+        and not summary["ungraded"]
+        and not summary["stop"],
+        "unverified terminal audit",
+    )
+    _verify_grades(_unpack(audit), members, state, summary)
+
+
+def _evaluate(split_bytes, *, released, expected, records, now):
+    """Return coverage and, only after a terminal audit, a fixed evaluation.
+
+    Supply a trusted release, independent digest and length bindings, and exact
+    JSON texts. The host and audit records are bound by the observer's links.
+    """
+    _, members = fixed.split_roster(split_bytes)
+    step, policy = released["step"], released["policy_sha256"]
+    need(
+        type(step) is int
+        and step >= 8
+        and released["scope"] == "GSPO"
+        and re.fullmatch("[0-9a-f]{64}", policy)
+        and len({m["scene_sha256"] for m in members.values()}) == fixed.TOTAL,
+        "unbound release or repeated scene",
+    )
+    plan = _checked(records["plan"], expected["plan"])
+    intent = _checked(records["intent"], expected["intent"])
+    _checked(records["activation"], expected["activation"])
+    observer = _checked(records["observer"], expected["observer"])
+    state = observer["rows"][str(step)]
+    review = expected["plan"]["sha256"]
+    need(
+        observer["read_only"] is True
+        and observer["training"] is False
+        and observer["source"] == expected["source"]
+        and expected["source"]
+        and state["policy"] == policy
+        and type(state["step"]) is type(plan["step"]) is int
+        and state["step"] == plan["step"] == step
+        and state["split"] == plan["split"] == fixed.SPLIT
+        and state["review"] == intent["review"] == review
+        and intent["retry"] is False
+        and plan["training"] is False
+        and type(plan["max_launches"]) is int
+        and plan["max_launches"] == 1
+        and not state.get("errors")
+        and type(state["complete"]) is bool,
+        "different evaluation",
+    )
+    host = _checked(records["status"], state["evidence"])
+    seen = _stamp(host["observed"])
+    issued = _stamp(intent["issued"])
+    need(
+        host["review"] == review
+        and host["identity"] == plan["host"]
+        and host["desired"]
+        and host["recorded"]
+        and host["keeper"]["keeper_pid"] == plan["owner"]["keeper_pid"]
+        and host["keeper"]["job_id"] == plan["manifest"]["id"]
+        and issued <= seen <= _stamp(plan["deadline"])
+        and seen == _stamp(state["observed"])
+        and seen <= _stamp(now) + 5,
+        "different owner or invalid observation window",
+    )
+    stopped = bool(host["fault"] or host["keeper"]["error"])
+    coverage = dict(
+        checkpoint=step,
+        planned=fixed.TOTAL,
+        observed_unix=seen,
+        graded=None,
+        ungraded=None,
+        score_verified=False,
+        state="stopped" if stopped else "waiting",
+    )
+    row = host["summary"] if host["summary"] is not None else host["progress"]
+    if row is None:
+        need(not state["complete"], "missing terminal summary")
+        return coverage, None
+    progress = _stamp(row["observed_unix"])
+    need(
+        host["packed"]
+        and host["replicas"] == 4
+        and issued <= progress <= seen + 5
+        and progress <= _stamp(now) + 5
+        and all(row[k] == state[k] for k in ("graded", "successes", "ungraded")),
+        "inconsistent evaluation progress",
+    )
+    counts = fixed.fixed_evaluation(
+        split_bytes, row, step=step, policy=policy, parallel=16
+    )
+    coverage.update(
+        graded=counts["graded"], ungraded=counts["ungraded"], progress_unix=progress
+    )
+    if not counts["complete"]:
+        need(not state["complete"], "premature completion")
+        coverage["state"] = "stopped" if stopped or row["stop"] else "running"
+        return coverage, None
+    if not state["complete"] or state["check"] is not None:
+        coverage["state"] = "stopped" if stopped or row["stop"] else "awaiting audit"
+        return coverage, None
+    _terminal(records, expected, members, state, plan, host)
+    coverage.update(state="verified", score_verified=True)
+    return coverage, counts
+
+
+def matched_evaluation(split_bytes, **panel):
+    """Validate one supplied panel or raise ValueError for malformed evidence."""
+    try:
+        return _evaluate(split_bytes, **panel)
+    except (
+        KeyError,
+        TypeError,
+        IndexError,
+        ArithmeticError,
+        OSError,
+        RecursionError,
+        zlib.error,
+    ) as exc:
+        raise ValueError("invalid matched evaluation receipt") from exc

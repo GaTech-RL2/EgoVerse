@@ -27,7 +27,8 @@ From the repository root, pass a JSON object with one or more of the following s
 | `ledger` | The observed `row`, trusted `parent`, `bindings`, `owner`, expected update `step`, and independent observation time `now` in Unix seconds. An optional `previous` observation checks monotonicity within one attempt. |
 | `sampled` | The raw successor collection `state`, expected `lineage`, sampled checkpoint `step`, and digests `checkpoint`, `policy`, `prior_policy`. |
 | `history` | Earlier `sampled` records in increasing order. Supply a continuous chain from the same lineage, with the current record in `sampled` if present. |
-| `evaluations` | A list of fixed LIBERO result records with `row`, `step`, `policy` and `parallel`. Supply the original digest-matched split file with `--fixed-split`. |
+| `evaluations` | Previously verified aggregate LIBERO results with `row`, `step`, `policy` and `parallel`. Supply the original digest-matched split file with `--fixed-split`. |
+| `matched` | A list of independent matched evaluation packets for the same `--fixed-split`. Only a terminal audit can add a matched score to the report. |
 
 ```sh
 python -m reproductions.leact.tracking.pear_snapshot packet.json > snapshot.html
@@ -89,3 +90,18 @@ These checks have no allocation, worker, publishing or training entry point. The
 ```sh
 python -m pytest -q tests/unit/test_pear_training_sr.py tests/unit/test_pear_matched_libero.py
 ```
+
+### Matched coverage and grade audit
+
+Use `matched` for observed panels. Give each checkpoint one input. The report rejects a duplicate across `matched` and `evaluations`. Keep private records outside the repository. The synthetic example in `tests/unit/test_pear_matched_evaluation.py` shows how to build a packet.
+
+| Field | What to supply |
+| --- | --- |
+| `released` | The private result of `tracking.pear_checkpoint_ingestion.release` for this checkpoint. |
+| `now` | An independent observation time in Unix seconds or a timestamp with a timezone. |
+| `expected` | Independent `bytes` and `sha256` bindings for `plan`, `intent`, `activation` and `observer`, plus the trusted observer `source` identity. Include the `proof` binding for terminal results. |
+| `records` | Exact UTF-8 JSON strings for those bound records and `status`. A completed audit also needs `audit` and `proof`. Keep original whitespace. The observer binds the status and audit bytes. |
+
+The report displays graded and ungraded coverage while a panel runs. At 297 grades it still waits for an independent audit. The audit checks the final summary against the observer, the supplied proof and one bounded gzip ledger. The ledger must contain one distinct episode per reset in split order. Binary grades, task successes, generated token totals and the 30-task mean must agree. The check compares evidence digests without opening episode files.
+
+A failed optional receipt appears as unverified. It cannot add a score to trends, task comparisons or CSV downloads. Other valid panels remain visible. For strict validation of one panel, call `tracking.pear_matched_evaluation.matched_evaluation(split_bytes, **panel)` directly. The function returns coverage and an optional scored result, and raises `ValueError` for inconsistent evidence.

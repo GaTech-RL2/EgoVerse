@@ -10,17 +10,25 @@ from pathlib import Path
 from .pear_checkpoint_trends import comparisons, history_csv, history_rows, task_csv
 from .pear_collection_metrics import collection, need
 from .pear_fixed_evaluation import fixed_evaluation
+from .pear_matched_evaluation import matched_evaluation
 from .pear_update_progress import project
 
 
 def snapshot(
-    *, ledger=None, sampled=None, split_bytes=None, evaluations=(), history=()
+    *,
+    ledger=None,
+    sampled=None,
+    split_bytes=None,
+    evaluations=(),
+    history=(),
+    matched=(),
 ):
-    """Accept the arguments of the three validators. Return aggregate fields only."""
+    """Project independent observations into an aggregate-only report."""
     need(
-        ledger is not None or sampled is not None or evaluations or history,
+        ledger is not None or sampled is not None or evaluations or history or matched,
         "No observations supplied",
     )
+    history = tuple(history)
     training = project(**ledger) if ledger is not None else None
     draws = collection(**sampled) if sampled is not None else None
     if ledger is not None and sampled is not None:
@@ -32,6 +40,8 @@ def snapshot(
             "Sampled policy and incoming training checkpoint differ",
         )
     fixed = []
+    joined = []
+    coverage = []
     seen = set()
     for receipt in evaluations:
         need(
@@ -39,10 +49,44 @@ def snapshot(
             "Missing split or repeated checkpoint",
         )
         fixed.append(fixed_evaluation(split_bytes, **receipt))
+        joined.append((receipt, fixed[-1]))
         seen.add(receipt["step"])
-    trends = history_rows(history, sampled, draws, zip(evaluations, fixed, strict=True))
+    samples = history + ((sampled,) if sampled is not None else ())
+    for panel in matched:
+        release = panel["released"]
+        step = release["step"]
+        need(
+            split_bytes is not None
+            and type(step) is int
+            and step >= 8
+            and step not in seen,
+            "Missing split or repeated checkpoint",
+        )
+        seen.add(step)
+        policy = release["policy_sha256"]
+        need(
+            all(
+                record["step"] != step or record["policy"] == policy
+                for record in samples
+            ),
+            "matched evaluation policy differs from sampling policy",
+        )
+        try:
+            status, score = matched_evaluation(split_bytes, **panel)
+        except ValueError:
+            # Keep a corrupt optional observation isolated from other panels.
+            status = dict(checkpoint=step, state="unverified", score_verified=False)
+            score = None
+        coverage.append(status)
+        if score is not None:
+            fixed.append(score)
+            joined.append((dict(step=step, policy=policy), score))
+    trends = history_rows(history, sampled, draws, joined)
     fixed.sort(key=lambda item: item["checkpoint"])
-    return dict(training=training, collection=draws, evaluations=fixed, trends=trends)
+    report = dict(training=training, collection=draws, evaluations=fixed, trends=trends)
+    if coverage:
+        report["matched"] = sorted(coverage, key=lambda item: item["checkpoint"])
+    return report
 
 
 def table(columns, rows):
@@ -285,6 +329,32 @@ svg{min-width:36rem;width:100%;display:block}div,details{margin:1rem 0}summary{c
         )
     output.extend(trends(data["trends"]))
     output.append('<h2 id="cp7-heldout">Independent LIBERO evaluation</h2>')
+    if data.get("matched"):
+        output.append("<h3>Matched evaluation coverage</h3>")
+        output.append(
+            table(
+                ["Checkpoint", "Status", "Graded", "Ungraded", "Observed (UTC)"],
+                (
+                    [
+                        f"CP{r['checkpoint']}",
+                        r["state"],
+                        "—"
+                        if r.get("graded") is None
+                        else f"{r['graded']} / {r['planned']}",
+                        "—" if r.get("ungraded") is None else r["ungraded"],
+                        datetime.fromtimestamp(
+                            r["observed_unix"], timezone.utc
+                        ).strftime("%Y-%m-%d %H:%M:%S")
+                        if "observed_unix" in r
+                        else "—",
+                    ]
+                    for r in data["matched"]
+                ),
+            )
+        )
+        output.append(
+            "<p>Only a verified matched panel contributes to the score tables and downloads.</p>"
+        )
     if data["evaluations"]:
         output.append(
             table(
@@ -323,7 +393,7 @@ def main(argv=None):
     parser.add_argument(
         "packet",
         type=Path,
-        help="Local JSON containing ledger, sampled, history and/or evaluations",
+        help="Local JSON containing ledger, sampled, history, evaluations or matched panels",
     )
     parser.add_argument(
         "--fixed-split", type=Path, help="Original fixed-297 split bytes for evaluation"
