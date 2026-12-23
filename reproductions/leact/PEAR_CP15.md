@@ -18,6 +18,14 @@ Use `original_head` to check publisher receipts and generated spans against the 
 
 `authorize_mirror` defaults to disabled. An explicit experiment checks the next assignment against a separately supplied `Scope`, the owner and a simultaneous local release ledger. A successful result is the string `simulate`. It supplies no dispatch authority.
 
+### Observed capacity after the first replacement
+
+Use `cluster.efe_pear_rollout_replay.turnover_bounds` with a mapping from logical peer slot to time-ordered `Occupancy` samples. Verify a single owner, policy, common clock and two-group operating limit for each stream before supplying it. A sample carries cumulative assignments and durable releases for that peer, the set of leased group and draw pairs, fleet-wide outstanding groups, and any waiting or unleased counts. The first two assignments and the interval to the first visible replacement are excluded.
+
+A whole eight-draw group requires two free slots on each of four replicas. Eight total vacancies alone can hide an overloaded replica. With the same two unfinished groups, full accounting and unchanged assignments, only releases can occur. The earlier sample supplies the lower time bound and the later sample supplies the upper bound. A change of groups or uncertain accounting contributes zero to the lower bound and its entire duration to the upper bound.
+
+Totals use peer-seconds. `any_peer_fit_seconds_min` merges overlapping intervals on the shared clock. These bounds describe capacity for the original workload. They establish neither scheduling permission nor how many extra draws could finish. They cannot measure GPU use or predict end-to-end speedup.
+
 ## Read-only report
 
 From the repository root, pass a JSON object with one or more of the following sections. The keys match the validator arguments. The synthetic fixtures in `tests/unit/test_pear_snapshot.py` show each input shape.

@@ -472,3 +472,190 @@ def replay(
         max_lease_queue_s=max_wait,
         issued_prefix=prefix,
     )
+
+
+@dataclass(frozen=True)
+class Occupancy:
+    """One validated sample from a peer serving two groups on a common clock.
+
+    The peer counts assignments and durable releases cumulatively. Each lease
+    is a (group key, draw index) pair. Outstanding groups are fleet-wide.
+    """
+
+    at: float
+    assignments: int
+    released: int
+    leased: frozenset
+    outstanding: int
+    waiting: int = 0
+    unleased: int = 0
+
+
+def _post_turnover(samples, totals, intervals):
+    prior = None
+    previous_pair = None
+    seen, retired = set(), set()
+    eligible_pairs = Counter()
+    previous_complete = previous_fit = False
+    kept = 0
+    for row in samples:
+        require(
+            isinstance(row, Occupancy)
+            and type(row.at) in (int, float)
+            and math.isfinite(row.at)
+            and all(
+                type(n) is int and n >= 0
+                for n in (
+                    row.assignments,
+                    row.released,
+                    row.outstanding,
+                    row.waiting,
+                    row.unleased,
+                )
+            )
+            and row.assignments >= 2
+            and 2 <= row.outstanding <= 16
+            and isinstance(row.leased, frozenset)
+            and row.released + len(row.leased) + row.unleased <= SIZE * row.assignments,
+            "invalid occupancy sample",
+        )
+        require(
+            all(
+                type(key) is tuple
+                and len(key) == 2
+                and type(key[0]) is str
+                and key[0]
+                and type(key[1]) is int
+                and 0 <= key[1] < SIZE
+                for key in row.leased
+            )
+            and retired.isdisjoint(row.leased),
+            "invalid or reused lease",
+        )
+        groups = frozenset(uid for uid, _ in row.leased)
+        load = Counter(i % 4 for _, i in row.leased)
+        peak = max(load.values(), default=0)
+        require(
+            len(groups) <= 2 and len(seen | groups) <= row.assignments and peak <= 4,
+            "impossible replica occupancy",
+        )
+        complete = (
+            not row.waiting
+            and not row.unleased
+            and row.released + len(row.leased) == SIZE * row.assignments
+        )
+        pair = (
+            groups if complete and len(groups) == 2 and row.outstanding < 16 else None
+        )
+        # The modulo-four route adds exactly two draws per replica.
+        room = pair is not None and peak <= 2
+        if prior is not None:
+            dt = row.at - prior.at
+            require(
+                dt > 0
+                and math.isfinite(dt)
+                and row.assignments >= prior.assignments
+                and row.released >= prior.released,
+                "regressing clock or counters",
+            )
+            removed = prior.leased - row.leased
+            retired.update(removed)
+            added_groups = row.assignments - prior.assignments
+            accounted = complete and previous_complete
+            if accounted:
+                # Newly seen draws must all belong to newly issued groups.
+                arrivals = {uid for uid, _ in row.leased - prior.leased}
+                require(
+                    len(removed) <= row.released - prior.released
+                    and len(arrivals) <= added_groups
+                    and arrivals.isdisjoint(seen),
+                    "lease changes exceed assignments or releases",
+                )
+            monotone = accounted and added_groups == 0
+            # Skip the initial pair and the entire gap to its first replacement.
+            if prior.assignments > 2:
+                totals["peer_seconds"] += dt
+                shared = prior.leased & row.leased
+                totals["free_lane_seconds_max"] += dt * (WIDTH - len(shared))
+                if monotone:
+                    totals["free_lane_seconds_min"] += dt * (WIDTH - len(prior.leased))
+                if monotone and pair is not None and pair == previous_pair:
+                    # Only releases can occur between these two samples.
+                    totals["stable_seconds"] += dt
+                    if previous_fit:
+                        intervals.append((prior.at, row.at))
+                        totals["fit_seconds_min"] += dt
+                    if room:
+                        totals["stable_fit_seconds_max"] += dt
+                else:
+                    totals["uncertain_seconds"] += dt
+        seen.update(groups)
+        if row.assignments > 2:
+            kept += 1
+            if pair is not None:
+                eligible_pairs[pair] += int(room)
+            if WIDTH - len(row.leased) >= SIZE:
+                totals["eight_free_samples"] += 1
+                if pair is None:
+                    totals["uncertain_samples"] += 1
+                elif room:
+                    totals["fit_samples"] += 1
+                else:
+                    totals["replica_rejections"] += 1
+        prior, previous_pair, previous_complete, previous_fit = (
+            row,
+            pair,
+            complete,
+            room,
+        )
+    require(kept >= 2, "need two observations after the initial assignments")
+    totals["samples"] += kept
+    totals["pairs_seen"] += len(eligible_pairs)
+    totals["pairs_fitting"] += sum(n > 0 for n in eligible_pairs.values())
+    totals["pairs_repeated"] += sum(n >= 2 for n in eligible_pairs.values())
+
+
+def turnover_bounds(streams):
+    """Bound room for an entire eight-draw group from observed peer samples.
+
+    Each stream must cover a single verified owner and policy. Pool durations
+    in peer-seconds. The separate clock union counts overlapping intervals once.
+    These are occupancy bounds only. They do not establish eligibility,
+    admission, accelerator activity or a change in throughput.
+    """
+    require(streams and set(streams) <= set(HOSTS[1:]), "expected logical peer slots")
+    totals = Counter(
+        peer_seconds=0.0,
+        stable_seconds=0.0,
+        uncertain_seconds=0.0,
+        fit_seconds_min=0.0,
+        stable_fit_seconds_max=0.0,
+        free_lane_seconds_min=0.0,
+        free_lane_seconds_max=0.0,
+        eight_free_samples=0,
+        fit_samples=0,
+        uncertain_samples=0,
+        replica_rejections=0,
+    )
+    intervals = []
+    for samples in streams.values():
+        _post_turnover(samples, totals, intervals)
+    duration = totals["peer_seconds"]
+    require(math.isfinite(duration * WIDTH), "unbounded observation window")
+    upper = min(
+        duration, totals["stable_fit_seconds_max"] + totals["uncertain_seconds"]
+    )
+    union = 0.0
+    end = -math.inf
+    for start, stop in sorted(intervals):
+        union += max(0, stop - max(end, start))
+        end = max(end, stop)
+    return dict(
+        totals,
+        fit_seconds_max=upper,
+        fit_share_min=totals["fit_seconds_min"] / duration,
+        fit_share_max=upper / duration,
+        any_peer_fit_seconds_min=union,
+        free_lane_share_min=totals["free_lane_seconds_min"] / (WIDTH * duration),
+        free_lane_share_max=totals["free_lane_seconds_max"] / (WIDTH * duration),
+    )

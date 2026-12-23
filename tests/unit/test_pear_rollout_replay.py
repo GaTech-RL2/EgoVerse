@@ -301,3 +301,191 @@ def test_balanced_work_preserves_service_cost():
     assert baseline["deferred_draws"] == 0
     assert replay(rows, width=4)["elapsed_s"] == 12
     assert replay(rows, width=4, penalty=2.0)["elapsed_s"] > 12
+
+
+def sample(
+    at,
+    *,
+    assigned=3,
+    groups=("B", "C"),
+    first=(0, 1, 2, 3),
+    second=(0, 1, 2, 3),
+    **changes,
+):
+    leased = frozenset(
+        (key, i)
+        for key, indices in zip(groups, (first, second), strict=True)
+        for i in indices
+    )
+    return replace(
+        g.Occupancy(at, assigned, 8 * assigned - len(leased), leased, 8), **changes
+    )
+
+
+def test_turnover_excludes_initial_samples_and_first_gap():
+    original = sample(0, assigned=2, groups=("A", "B"), first=range(8), second=range(8))
+    rows = [
+        original,
+        sample(100, first=range(8)),
+        sample(104),
+        sample(107, first=(0, 1)),
+    ]
+    result = g.turnover_bounds({"peer1": rows})
+    assert result["peer_seconds"] == result["stable_seconds"] == 7
+    assert result["samples"] == 3 and result["fit_samples"] == 2
+    assert (
+        result["pairs_seen"] == result["pairs_fitting"] == result["pairs_repeated"] == 1
+    )
+    assert result["fit_seconds_min"] == 3
+    assert result["fit_seconds_max"] == 7
+    assert result["fit_share_min"] == pytest.approx(3 / 7)
+    assert result["free_lane_seconds_min"] == 4 * 4 + 8 * 3
+    assert result["free_lane_seconds_max"] == 8 * 4 + 10 * 3
+    assert not any(
+        k in result
+        for k in ("speedup", "admissions", "gpu_utilization", "episodes_added")
+    )
+    assert "group_uid" not in result and "peer1" not in result
+
+
+def test_eight_free_can_still_overload_one_replica():
+    uneven = sample(0, first=(0, 1, 4, 5), second=(0, 1, 4, 5))
+    result = g.turnover_bounds({"peer1": [uneven, replace(uneven, at=5)]})
+    assert result["eight_free_samples"] == result["replica_rejections"] == 2
+    assert result["fit_samples"] == result["fit_seconds_max"] == 0
+    assert result["pairs_seen"] == 1 and result["pairs_fitting"] == 0
+
+
+def test_changed_pairs_allow_an_entire_unobserved_gap():
+    rows = [
+        sample(1),
+        sample(3),
+        sample(12, assigned=4, groups=("C", "D")),
+        sample(15, assigned=4, groups=("C", "D")),
+    ]
+    r = g.turnover_bounds({"peer1": rows})
+    assert (
+        r["peer_seconds"] == 14
+        and r["stable_seconds"] == 5
+        and r["uncertain_seconds"] == 9
+    )
+    assert r["fit_seconds_min"] == 5 and r["fit_seconds_max"] == 14
+    assert r["free_lane_seconds_min"] == 5 * 8
+    assert r["free_lane_seconds_max"] == 5 * 8 + 9 * 12
+    assert r["pairs_seen"] == r["pairs_fitting"] == r["pairs_repeated"] == 2
+
+
+def test_synchronized_peers_have_separate_dwell_and_clock_union():
+    r = g.turnover_bounds(
+        {
+            "peer1": [sample(10), sample(19)],
+            "peer2": [sample(14), sample(16)],
+            "peer3": [sample(18), sample(22)],
+        }
+    )
+    assert r["fit_seconds_min"] == r["peer_seconds"] == 15
+    assert r["any_peer_fit_seconds_min"] == 12
+    assert r["fit_share_min"] == r["fit_share_max"] == 1
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"outstanding": 16},
+        {"waiting": 1},
+        {"released": 15},
+        {"unleased": 1, "released": 15},
+    ],
+)
+def test_ambiguous_frames_never_supply_lower_bound(patch):
+    r = g.turnover_bounds({"peer1": [sample(1, **patch), sample(5)]})
+    assert r["uncertain_samples"] == 1 and r["uncertain_seconds"] == 4
+    assert r["fit_share_min"] == 0 and r["fit_share_max"] == 1
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],
+        [sample(0, assigned=2), sample(8)],
+        [sample(0), sample(0)],
+        [sample(0), sample(float("nan"))],
+        [sample(1), sample(2, assigned=2)],
+        [sample(1), sample(2, released=15)],
+        [sample(1), sample(2, released=17)],
+        [sample(1), sample(2, waiting=True)],
+        [sample(1), sample(2, first=(0, 1, 2, 8))],
+        [sample(1), sample(2, first=(1, 2, 3, 4))],
+        [
+            sample(1),
+            sample(2, first=(1, 2, 3)),
+            sample(3, assigned=4, groups=("B", "D")),
+        ],
+    ],
+)
+def test_invalid_turnover_or_reused_lease(rows):
+    with pytest.raises(ValueError):
+        g.turnover_bounds({"peer1": rows})
+
+
+def test_turnover_bounds_against_all_replica_loads():
+    from itertools import product
+
+    prospective = g.replicas(17)
+    for loads in product(range(5), repeat=4):
+        indices = [[], []]
+        for replica, count in enumerate(loads):
+            for offset in range(count):
+                indices[offset % 2].append(replica + 4 * (offset // 2))
+        row = sample(0, first=indices[0], second=indices[1])
+        r = g.turnover_bounds({"peer1": [row, replace(row, at=1)]})
+        both = all(indices)
+        room = both and all(n + prospective.count(i) <= 4 for i, n in enumerate(loads))
+        assert r["fit_samples"] == 2 * int(room)
+        assert r["fit_seconds_min"] == int(room)
+        assert r["fit_seconds_max"] == int(room or not both)
+        assert (
+            r["eight_free_samples"]
+            == r["fit_samples"] + r["uncertain_samples"] + r["replica_rejections"]
+        )
+
+
+def test_synthetic_release_schedule_is_inside_the_sampled_bounds():
+    # Each peer starts with sixteen leases. The first half of each group's
+    # draws finish at 1 through 4, and the other half stay until time 12.
+    releases = {
+        (name, i): i + 1 if i < 4 else 12 for name in ("B", "C") for i in range(8)
+    }
+    samples = []
+    for at in (0, 2, 3, 5, 10):
+        held = frozenset(key for key, release in releases.items() if release > at)
+        samples.append(g.Occupancy(at, 3, 24 - len(held), held, 6))
+    r = g.turnover_bounds({"peer1": samples})
+    # Two draws fit per replica starting at time 4, between observations 3 and 5.
+    assert r["fit_seconds_min"] == 5 < 6 < r["fit_seconds_max"] == 7
+    vacant = sum(max(0, 10 - t) for t in releases.values())
+    assert r["free_lane_seconds_min"] <= vacant <= r["free_lane_seconds_max"]
+
+
+def test_one_new_assignment_cannot_replace_both_observed_groups():
+    rows = [sample(0), sample(1, assigned=4, groups=("D", "E"))]
+    with pytest.raises(ValueError, match="assignments or releases"):
+        g.turnover_bounds({"peer1": rows})
+    rows[1] = sample(1, assigned=5, groups=("D", "E"))
+    assert g.turnover_bounds({"peer1": rows})["uncertain_seconds"] == 1
+
+
+def test_a_new_assignment_cannot_reopen_an_existing_group():
+    # B gets an extra draw despite all its original draws being accounted for.
+    rows = [sample(0), sample(1, assigned=5, groups=("B", "D"), first=range(5))]
+    with pytest.raises(ValueError, match="assignments or releases"):
+        g.turnover_bounds({"peer1": rows})
+
+
+def test_incomplete_final_sample_cannot_exceed_cumulative_group_count():
+    rows = [
+        sample(1, first=range(8)),
+        sample(2, groups=("D", "E"), released=15),
+    ]
+    with pytest.raises(ValueError, match="impossible replica occupancy"):
+        g.turnover_bounds({"peer1": rows})
