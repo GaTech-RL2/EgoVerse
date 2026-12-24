@@ -203,3 +203,61 @@ def packing(lengths):
         "changed total host charge",
     )
     return result
+
+
+def compare_limits(
+    lengths,
+    order,
+    *,
+    lower_limit,
+    proposed_limit,
+    reserve,
+    sampled_free,
+    preview=False,
+):
+    """Audit a supplied permutation without changing the planner. All sizes are bytes.
+
+    The aggregate charge can rule out a limit for every possible permutation.
+    The peak charge tests only the supplied order. Samples are historical and
+    cannot authorize a placement.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    need(
+        isinstance(lengths, (tuple, list))
+        and len(lengths) == 512
+        and isinstance(order, (tuple, list))
+        and len(order) == 512
+        and all(type(i) is int for i in order)
+        and sorted(order) == list(range(512)),
+        "expected 512 complete histories and their ordinal permutation",
+    )
+    need(
+        isinstance(sampled_free, (tuple, list))
+        and len(sampled_free) == 4
+        and all(
+            type(n) is int and n > 0
+            for n in (lower_limit, proposed_limit, reserve, *sampled_free)
+        ),
+        "positive byte counts and one sample per host required",
+    )
+    planned = [
+        node_peak([lengths[i] for i in order[k : k + 8]]) for k in range(0, 512, 8)
+    ]
+    total = sum(planned)
+    need(
+        total > len(planned) * lower_limit, "lower limit not ruled out by total charge"
+    )
+    need(max(planned) <= proposed_limit, "order exceeds proposed planning limit")
+    required = [charge + reserve for charge in planned]
+    margin = min(sampled_free) - max(required)
+    need(margin > 0, "insufficient sampled headroom after reserve")
+    return {
+        "planning_only": True,
+        "input_tokens": sum(lengths),
+        "planned_bytes": planned,
+        "required_bytes": required,
+        "peak_lower_bound_bytes": (total + len(planned) - 1) // len(planned),
+        "sampled_margin_bytes": margin,
+    }

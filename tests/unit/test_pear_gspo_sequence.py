@@ -263,3 +263,84 @@ def test_geometry_at_chunk_boundary_and_balanced_fallback():
     assert p.packing(lengths) == p._rebalance_host_order(
         lengths, list(map(p.variable_bytes, lengths))
     )
+
+
+def cost_example():
+    lengths = list(range(1, 513))
+    order = list(reversed(range(512)))
+    blocks = [lengths[k : k + 8] for k in range(0, 512, 8)]
+    mean = sum(p.node_peak(block) for block in blocks) // 64
+    peak = p.node_peak(blocks[-1])
+    return dict(
+        lengths=lengths,
+        order=order,
+        lower_limit=mean - 1,
+        proposed_limit=peak,
+        reserve=9,
+        sampled_free=[peak + n for n in (20, 14, 10, 18)],
+    )
+
+
+def test_packing_comparison_is_opt_in_and_preserves_the_existing_plan():
+    packet = cost_example()
+    before = p.packing(packet["lengths"])
+    assert p.compare_limits(**packet) is None
+    with pytest.raises(ValueError, match="literal preview"):
+        p.compare_limits(**packet, preview=1)
+    result = p.compare_limits(**packet, preview=True)
+    assert result["planning_only"] is True
+    assert result["input_tokens"] == sum(range(1, 513))
+    costs = result["planned_bytes"]
+    assert len(costs) == 64
+    assert costs[0] == p.node_peak(list(range(505, 513)))
+    assert costs[-1] == p.node_peak(list(range(1, 9)))
+    fixed = p.node_peak([1] * 8) - 8 * p.variable_bytes(1)
+    total = sum(map(p.variable_bytes, range(1, 513))) + 64 * fixed
+    assert sum(costs) == total
+    assert result["peak_lower_bound_bytes"] == (total + 63) // 64
+    assert result["required_bytes"] == [cost + 9 for cost in costs]
+    assert result["sampled_margin_bytes"] == 1
+    assert packet == cost_example()
+    assert p.packing(packet["lengths"]) == before
+
+
+def test_aggregate_impossibility_differs_from_failure_of_one_order():
+    packet = cost_example()
+    packet["lower_limit"] = packet["proposed_limit"] - 1
+    with pytest.raises(ValueError, match="not ruled out"):
+        p.compare_limits(**packet, preview=True)
+    packet = cost_example()
+    packet["proposed_limit"] -= 1
+    with pytest.raises(ValueError, match="order exceeds"):
+        p.compare_limits(**packet, preview=True)
+
+
+def test_packing_comparison_rejects_equality_at_both_strict_boundaries():
+    packet = cost_example()
+    packet["lengths"] = [1] * 512
+    packet["lower_limit"] = p.node_peak([1] * 8)
+    with pytest.raises(ValueError, match="not ruled out"):
+        p.compare_limits(**packet, preview=True)
+    packet = cost_example()
+    packet["sampled_free"][2] -= 1
+    with pytest.raises(ValueError, match="headroom"):
+        p.compare_limits(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("order", [0] * 512),
+        ("order", [False, *range(1, 512)]),
+        ("lengths", [1] * 511),
+        ("lengths", [0] * 512),
+        ("lower_limit", True),
+        ("proposed_limit", 1.0),
+        ("reserve", -1),
+        ("sampled_free", [1] * 3),
+        ("sampled_free", [1, 1, 1, False]),
+    ],
+)
+def test_packing_comparison_rejects_incomplete_or_malformed_inputs(key, value):
+    with pytest.raises(ValueError):
+        p.compare_limits(**dict(cost_example(), **{key: value}), preview=True)

@@ -12,6 +12,14 @@ Use `original_head` to check publisher receipts and generated spans against the 
 
 `cluster.efe_pear_gspo_packing.packing(lengths)` returns a permutation of all 512 input ordinals. Each consecutive 32 entries form a synchronous batch on four eight-rank hosts. The fallback rebalances host charges and accepts a clustered order only if it improves total synchronized lengths without increasing individual batch maxima or the peak host charge. The 1,152 GiB planning bound needs separate physical memory verification before use.
 
+### Comparing a rejected planning limit with a proposed limit
+
+Use `cluster.efe_pear_gspo_packing.compare_limits(lengths, order, lower_limit=low, proposed_limit=high, reserve=extra, sampled_free=free, preview=True)` with complete lengths and an independently verified permutation. Supply positive byte counts and one effective free-memory sample for each of the four hosts. The default result is `None`.
+
+The 64 host charges include the fixed reservation in `node_peak`. Their sum is independent of order. Only a total above `64 * low` rules out the lower limit by this argument. Every charge in the proposed order must fit `high`. After adding `extra` to each, the largest requirement must be strictly below the smallest sample. The report gives the lower bound on the peak and the remaining sampled margin in bytes.
+
+This comparison leaves `packing` and its limit unchanged. Historical samples cannot establish current capacity or authorize a placement. See `cost_example()` in `tests/unit/test_pear_gspo_sequence.py` for synthetic inputs.
+
 ## Rollout experiments
 
 `cluster.efe_pear_rollout_replay.replay` takes ordered LIBERO group dictionaries with a group UID, dispatch ordinal, logical route slot, eight indexed draw durations in seconds and a Boolean usability verdict. Use `primary`, `peer1`, `peer2`, and `peer3` as logical slots. Pass the frozen prefix using `prior_groups`, `prior_usable`, and `first_ordinal`. The replay waits for all eight releases before consulting the verdict. It limits outstanding groups to 16, draws per host to 16 and draws per replica to four. Elapsed seconds are a model of the supplied trace.
