@@ -344,3 +344,124 @@ def test_packing_comparison_rejects_equality_at_both_strict_boundaries():
 def test_packing_comparison_rejects_incomplete_or_malformed_inputs(key, value):
     with pytest.raises(ValueError):
         p.compare_limits(**dict(cost_example(), **{key: value}), preview=True)
+
+
+def test_host_budgets_are_opt_in_and_preserve_an_order_that_already_fits():
+    lengths = list(range(1, 513))
+    order = p.packing(lengths)
+    original_limit = p.NODE_LIMIT
+    budgets = tuple(
+        max(
+            p.node_peak([lengths[i] for i in order[j : j + 8]])
+            for j in range(8 * host, 512, 32)
+        )
+        for host in range(4)
+    )
+    assert p.compare_host_budgets(lengths, order, budgets=budgets) is None
+    with pytest.raises(ValueError, match="literal preview"):
+        p.compare_host_budgets(lengths, order, budgets=budgets, preview=1)
+    report = p.compare_host_budgets(lengths, order, budgets=budgets, preview=True)
+    assert report["planning_only"] is True
+    assert report["initial_peaks"] == report["proposed_peaks"] == list(budgets)
+    assert report["proposed_order"] == order == p.packing(lengths)
+    assert report["proposed_order"] is not order
+    assert p.NODE_LIMIT == original_limit
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_host_budgets_swap_whole_histories_inside_each_batch(count):
+    # At these lengths each token has the same cost. Only exchanging
+    # exactly count histories can transfer one token's charge.
+    source = [11] * 8
+    peer = [11 - count] + [12] * 7
+    unit = p.variable_bytes(11) - p.variable_bytes(10)
+    light = p.node_peak([1] * 8)
+    budgets = [light, p.node_peak(peer) + unit, light, p.node_peak(source) - unit]
+    order = list(reversed(range(512)))
+    lengths = ([1] * 8 + peer + [1] * 8 + source)[::-1] * 16
+    snapshot = lengths.copy(), order.copy(), budgets.copy()
+    report = p.compare_host_budgets(lengths, order, budgets=budgets, preview=True)
+    assert report == p.compare_host_budgets(
+        lengths, order, budgets=budgets, preview=True
+    )
+    assert (lengths, order, budgets) == snapshot
+    assert report["blocked_batch"] is report["reason"] is None
+    assert report["initial_peaks"] == [
+        light,
+        p.node_peak(peer),
+        light,
+        p.node_peak(source),
+    ]
+    assert report["proposed_peaks"] == budgets
+    proposed = report["proposed_order"]
+    assert sorted(proposed) == list(range(512))
+    for start in range(0, 512, 32):
+        given = order[start : start + 32]
+        batch = proposed[start : start + 32]
+        assert sorted(batch) == sorted(given)
+        assert max(lengths[i] for i in batch) == max(lengths[i] for i in given)
+        # Equal lengths still have distinct IDs. Ties favor earlier slots.
+        expected = given.copy()
+        expected[8 : 8 + count], expected[24 : 24 + count] = (
+            given[24 : 24 + count],
+            given[8 : 8 + count],
+        )
+        assert batch == expected
+        assert [
+            p.node_peak([lengths[i] for i in batch[k : k + 8]]) for k in range(0, 32, 8)
+        ] == budgets
+
+
+def test_host_budgets_repeat_moves_across_a_chunk_boundary():
+    lengths = [65] * 8 + [64] * 8 + [1] * 496
+    order = tuple(range(512))
+    light = p.node_peak([1] * 8)
+    budgets = [p.node_peak([65] * n + [64] * (8 - n)) for n in (3, 5)] + [light, light]
+    result = p.compare_host_budgets(lengths, order, budgets=budgets, preview=True)
+    proposed = result["proposed_order"]
+    assert result["proposed_peaks"] == budgets
+    assert sorted(proposed[:16]) == list(range(16))
+    assert sum(i < 8 for i in proposed[:8]) == 3
+    assert proposed[16:] == list(order[16:])
+
+
+@pytest.mark.parametrize(
+    "spare,reason", [(0, "batch exceeds total budget"), (2, "no safe exchange found")]
+)
+def test_host_budgets_late_failure_never_returns_a_partial_order(spare, reason):
+    # The first batch can exchange a long history. The last has no unequal pair.
+    lengths = [3] * 8 + [1] * 472 + [2] * 32
+    order = list(range(512))
+    peak = p.node_peak([2] * 8)
+    budgets = [peak - 1, peak + spare, peak, peak]
+    snapshot = lengths.copy(), order.copy(), budgets.copy()
+    result = p.compare_host_budgets(lengths, order, budgets=budgets, preview=True)
+    assert result["blocked_batch"] == 15
+    assert result["reason"] == reason
+    assert result["proposed_order"] is result["proposed_peaks"] is None
+    assert (lengths, order, budgets) == snapshot
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("order", [0] * 512),
+        ("order", [False, *range(1, 512)]),
+        ("order", [*range(511), 512]),
+        ("lengths", [1] * 511),
+        ("lengths", [0] * 512),
+        ("lengths", [1.0] * 512),
+        ("lengths", [True] * 512),
+        ("lengths", [256001] * 512),
+        ("lengths", [1] * 511 + [2]),
+        ("budgets", [1] * 3),
+        ("budgets", [1, 1, 1, True]),
+        ("budgets", [1, 1, 1, 2.0]),
+        ("budgets", [1, 1, 1, 0]),
+    ],
+)
+def test_host_budgets_reject_invalid_inputs(key, value):
+    args = dict(lengths=[1] * 512, order=list(range(512)), budgets=[p.NODE_LIMIT] * 4)
+    args[key] = value
+    with pytest.raises(ValueError):
+        p.compare_host_budgets(**args, preview=True)

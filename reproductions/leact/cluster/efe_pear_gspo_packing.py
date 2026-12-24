@@ -261,3 +261,116 @@ def compare_limits(
         "peak_lower_bound_bytes": (total + len(planned) - 1) // len(planned),
         "sampled_margin_bytes": margin,
     }
+
+
+def _best_exchange(charges, loads, limits, donor):
+    """Find one equal-size swap that reduces excess without overloading its peer."""
+    from itertools import combinations, product
+
+    def groups(host, count):
+        slots = range(8 * host, 8 * (host + 1))
+        for group in combinations(slots, count):
+            yield group, sum(charges[i] for i in group)
+
+    excess = loads[donor] - limits[donor]
+    best = None
+    for host, load in enumerate(loads):
+        room = limits[host] - load
+        if room <= 0:
+            continue
+        for count in range(1, 4):
+            for (left, a), (right, b) in product(
+                groups(donor, count), groups(host, count)
+            ):
+                transfer = a - b
+                if not 0 < transfer <= room:
+                    continue
+                # Prefer the smallest remaining excess, then the lightest
+                # recipient. Break ties by size and the original rank positions.
+                score = (max(0, excess - transfer), load + transfer, count, left, right)
+                if best is None or score < best:
+                    best = score
+    return None if best is None else best[-2:]
+
+
+def compare_host_budgets(lengths, order, *, budgets, preview=False):
+    """Preview whole-history exchanges within each supplied batch of 32.
+
+    Budgets are four independent byte limits after any safety reserves.
+    A failed search never returns a partial order or changes the planner.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    need(
+        isinstance(lengths, (list, tuple))
+        and isinstance(order, (list, tuple))
+        and len(lengths) == len(order) == 512
+        and all(type(i) is int for i in order)
+        and sorted(order) == list(range(512)),
+        "expected 512 histories and their original permutation",
+    )
+    need(
+        isinstance(budgets, (list, tuple))
+        and len(budgets) == 4
+        and all(type(b) is int and b > 0 for b in budgets),
+        "expected four positive host budgets in bytes",
+    )
+    costs = [variable_bytes(n) for n in lengths]
+    need(
+        max(lengths[i] for i in order[:32]) == max(lengths),
+        "longest history missing from first batch",
+    )
+
+    def charges_for(ids):
+        return [
+            node_peak([lengths[i] for i in ids[start : start + 8]])
+            for start in range(0, len(ids), 8)
+        ]
+
+    def peaks(charges):
+        return [max(charges[host::4]) for host in range(4)]
+
+    original = charges_for(order)
+    report = {
+        "planning_only": True,
+        "initial_peaks": peaks(original),
+        "proposed_order": None,
+        "proposed_peaks": None,
+        "blocked_batch": None,
+        "reason": None,
+    }
+    proposal = []
+    for batch in range(16):
+        start = 32 * batch
+        given = order[start : start + 32]
+        ids = list(given)
+        loads = original[4 * batch : 4 * batch + 4]
+        if sum(loads) > sum(budgets):
+            return dict(
+                report, blocked_batch=batch, reason="batch exceeds total budget"
+            )
+        for _ in range(128):
+            donor = max(range(4), key=lambda host: loads[host] - budgets[host])
+            if loads[donor] <= budgets[donor]:
+                break
+            move = _best_exchange([costs[i] for i in ids], loads, budgets, donor)
+            if move is None:
+                return dict(
+                    report, blocked_batch=batch, reason="no safe exchange found"
+                )
+            for i, j in zip(*move, strict=True):
+                ids[i], ids[j] = ids[j], ids[i]
+            loads = charges_for(ids)
+        if any(n > limit for n, limit in zip(loads, budgets, strict=True)):
+            return dict(report, blocked_batch=batch, reason="exchange limit reached")
+        need(sorted(ids) == sorted(given), "changed batch membership")
+        proposal.extend(ids)
+
+    final = charges_for(proposal)
+    need(sum(final) == sum(original), "changed total host charge")
+    need(
+        all(load <= budgets[index % 4] for index, load in enumerate(final)),
+        "proposed charge exceeds host budget",
+    )
+    return dict(report, proposed_order=proposal, proposed_peaks=peaks(final))

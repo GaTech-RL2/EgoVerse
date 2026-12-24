@@ -20,6 +20,14 @@ The 64 host charges include the fixed reservation in `node_peak`. Their sum is i
 
 This comparison leaves `packing` and its limit unchanged. Historical samples cannot establish current capacity or authorize a placement. See `cost_example()` in `tests/unit/test_pear_gspo_sequence.py` for synthetic inputs.
 
+### Comparing four different host budgets
+
+Call `cluster.efe_pear_gspo_packing.compare_host_budgets(lengths, order, budgets=limits, preview=True)` with the 512 complete lengths, an independently verified permutation and four positive byte limits in host order. Subtract any extra safety reserves before supplying the limits. Each eight-history charge already includes the fixed reservation in `node_peak`. The default result is `None`.
+
+The comparison keeps the same 32 episode IDs in each synchronous batch. It can exchange one, two or three whole histories at a time between an overloaded host and a peer with room. A successful preview returns the original and proposed per-host peaks in bytes (`initial_peaks`, `proposed_peaks`) and a separate `proposed_order`. Neither the inputs nor the default planner change.
+
+On failure, `blocked_batch` gives the zero-based batch index and `reason` explains why both proposed fields are `None`. A batch whose total charge exceeds the four limits combined cannot fit. If no safe exchange is found or the search reaches 128 exchanges in a batch, another permutation may still work. See the synthetic examples in `test_pear_gspo_sequence.py`. A preview gives no guarantee of physical capacity.
+
 ## Rollout experiments
 
 `cluster.efe_pear_rollout_replay.replay` takes ordered LIBERO group dictionaries with a group UID, dispatch ordinal, logical route slot, eight indexed draw durations in seconds and a Boolean usability verdict. Use `primary`, `peer1`, `peer2`, and `peer3` as logical slots. Pass the frozen prefix using `prior_groups`, `prior_usable`, and `first_ordinal`. The replay waits for all eight releases before consulting the verdict. It limits outstanding groups to 16, draws per host to 16 and draws per replica to four. Elapsed seconds are a model of the supplied trace.
