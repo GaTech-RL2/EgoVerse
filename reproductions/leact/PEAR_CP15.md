@@ -103,6 +103,14 @@ Pass the same ledger inputs used by `project`. Each normalized status dictionary
 
 The default returns `None`. A preview checks both observations against the validated ledger, so identical reports with incorrect counts also fail. The result is the ordinary aggregate projection. Agreement at the two endpoints cannot establish continuous stability or live execution.
 
+### Checking progress before serving
+
+Use `pear_update_progress.service_window(ledger=packet, expires_at=cutoff, preview=True)` with the same authenticated ledger inputs as `project`. Supply `now` and the independent cutoff in Unix seconds. The observation must be between zero and 180 seconds old, inclusive. Even a fresh observation fails if `now` equals or exceeds the cutoff.
+
+This comparison checks step 16 while serving is still waiting. Aggregation requires 13 to 16 distinct batch acknowledgements. Later phases through checkpoint creation require all 16. The `window_ledger` fixture in the snapshot tests shows a synthetic example.
+
+The default returns `None`. A successful preview returns the ordinary aggregate progress report. The check reads no clock or worker state and gives no authority to start serving.
+
 ### Checkpoint trends and held-out groups
 
 Open `snapshot.html#cp7-trends` for the training and evaluation series. The raw training rate uses every graded LIBERO draw. The equal-task line appears only after all 30 canonical tasks have grades. The CSV includes usable groups per million generated tokens when every closed LIBERO draw has a known cost. Usable groups per hour uses the interval after the first recorded observation and requires observation times for all groups.

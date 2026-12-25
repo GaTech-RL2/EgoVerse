@@ -271,3 +271,41 @@ def compare_status(before, after, *, ledger, expected_journal, preview=False):
             "status differs from the expected journal or ledger progress",
         )
     return report
+
+
+def service_window(*, ledger, expires_at, preview=False):
+    """Check a saved step 16 observation against an independent expiration time.
+
+    The caller authenticates the ledger inputs and the two clock readings.
+    A match returns aggregate progress and cannot authorize serving.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+
+    row = ledger["row"]
+    update = row["successor_update"]
+    need(
+        type(update["phase"]) is str and update["phase"] in PHASES[1:-1],
+        "outside the step 16 service window",
+    )
+    acks = update["ack_sha256s"]
+    need(
+        type(acks) is list and all(type(value) is str for value in acks),
+        "invalid batch acknowledgements",
+    )
+    report = project(**ledger)
+    now = ledger["now"]
+    need(
+        type(expires_at) in (int, float)
+        and math.isfinite(expires_at)
+        and report["observed_unix"] <= now < expires_at,
+        "future observation or expired window",
+    )
+    need(
+        report["step"] == 16
+        and 13 <= report["batches"] <= 16
+        and row["journal"]["stages"]["serving"]["status"] == "waiting",
+        "outside the step 16 service window",
+    )
+    return report
