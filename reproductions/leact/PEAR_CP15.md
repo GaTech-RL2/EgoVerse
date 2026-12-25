@@ -110,6 +110,12 @@ Open `snapshot.html#cp7-heldout` for the separate held-out report. Its tables co
 * `release` checks the commit, serving record, ACK, policy, checkpoint and durable observation against the journal and previous checkpoint. Its return value retains private references for chaining. Keep it outside the report.
 * `next_case` selects one unissued DeepSWE case from a supplied checkpoint queue, model availability, ordered task roster, attempt ledger and holds. It blocks on running or unresolved work. It does not dispatch or modify the queue.
 
+### Comparing selected groups with a cohort
+
+A matching count can hide a substituted group. Pass an independently authenticated cohort and the same inputs used by `collection` to `tracking.pear_collection_metrics.cohort_membership(cohort=cohort, preview=True, **inputs)`. The comparison requires every collection group to be complete and the cohort to list each selected group exactly once under the same policy. Group order may differ.
+
+The default returns `None`. The preview reports counts only. It counts 512 cohort entries without opening them or assuming each contains an episode ID. Verify individual episode references and publication separately.
+
 ## CPU tests
 
 ```sh

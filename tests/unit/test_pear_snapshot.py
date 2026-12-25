@@ -649,3 +649,57 @@ def test_prospective_exclusion_blocks_reset_and_scene_aliases(monkeypatch, chang
         configs["1"]["scene_sha256"] = digest("elsewhere")
     with pytest.raises(ValueError):
         check_reservations(split, configs, **params)
+
+
+def membership_example():
+    packet = sampled()
+    roster = []
+    for suite, count in metrics.TARGETS.items():
+        for _ in range(count):
+            row = add(packet, [0, 1] * 4, suite=suite, selected=True)
+            roster.append(dict(group_uid=row["group_uid"]))
+    add(packet, [0] * 8)
+    packet["cohort"] = dict(
+        policy_snapshot_sha256=packet["policy"],
+        groups=roster[::-1],
+        episodes=[dict(reference=i) for i in range(512)],
+    )
+    return packet
+
+
+def test_membership_uses_group_ids_only():
+    packet = membership_example()
+    original = deepcopy(packet)
+    assert metrics.cohort_membership(**packet) is None
+    with pytest.raises(ValueError):
+        metrics.cohort_membership(**packet, preview=1)
+    assert metrics.cohort_membership(**packet, preview=True) == dict(
+        sampled_checkpoint=14, closed_groups=65, selected_groups=64, cohort_entries=512
+    )
+    assert packet == original
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda c, g: c.update(policy_snapshot_sha256="another"),
+        lambda c, g: c["groups"].pop(),
+        lambda c, g: c["groups"].append(c["groups"][0]),
+        lambda c, g: c["groups"][0].update(c["groups"][1]),
+        lambda c, g: c["groups"][0].update(group_uid=next(reversed(g))),
+        lambda c, g: c["groups"][0].update(group_uid="foreign"),
+        lambda c, g: c["groups"][0].pop("group_uid"),
+        lambda c, g: c["episodes"].pop(),
+        lambda c, g: c.update(episodes="x" * 512),
+        lambda c, g: g[next(reversed(g))].update(status="inflight"),
+        lambda c, g: g[next(iter(g))].update(selected=False),
+        lambda c, g: g[next(iter(g))]["episodes"][0].update(
+            episode_id=g[next(reversed(g))]["episodes"][0]["episode_id"]
+        ),
+    ],
+)
+def test_membership_rejects_changes(change):
+    packet = membership_example()
+    change(packet["cohort"], packet["state"]["groups"])
+    with pytest.raises(ValueError):
+        metrics.cohort_membership(**packet, preview=True)

@@ -241,3 +241,48 @@ def collection(state, *, lineage, step, checkpoint, policy, prior_policy):
             target=sum(TARGETS.values()),
         ),
     )
+
+
+def cohort_membership(
+    state, cohort, *, lineage, step, checkpoint, policy, prior_policy, preview=False
+):
+    """Compare selected group IDs in two separately authenticated snapshots.
+
+    Episode entries in the cohort may be opaque references. Only their count
+    is checked here. The collection state supplies the original native draws.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    counts = collection(
+        state,
+        lineage=lineage,
+        step=step,
+        checkpoint=checkpoint,
+        policy=policy,
+        prior_policy=prior_policy,
+    )["total"]
+    groups = state["groups"]
+    selected = {uid for uid, row in groups.items() if row.get("selected") is True}
+    roster = cohort["groups"]
+    entries = cohort["episodes"]
+    need(
+        cohort["policy_snapshot_sha256"] == policy
+        and counts["closed"] == len(groups)
+        and type(roster) is list
+        and len(roster) == len(selected) == counts["admitted"] == sum(TARGETS.values())
+        and all(
+            isinstance(row, dict) and type(row.get("group_uid")) is str
+            for row in roster
+        )
+        and {row["group_uid"] for row in roster} == selected
+        and type(entries) is list
+        and len(entries) == 8 * len(selected),
+        "different policy, incomplete collection or changed cohort membership",
+    )
+    return dict(
+        sampled_checkpoint=step,
+        closed_groups=counts["closed"],
+        selected_groups=len(selected),
+        cohort_entries=len(entries),
+    )
