@@ -28,6 +28,14 @@ The comparison keeps the same 32 episode IDs in each synchronous batch. It can e
 
 On failure, `blocked_batch` gives the zero-based batch index and `reason` explains why both proposed fields are `None`. A batch whose total charge exceeds the four limits combined cannot fit. If no safe exchange is found or the search reaches 128 exchanges in a batch, another permutation may still work. See the synthetic examples in `test_pear_gspo_sequence.py`. A preview gives no guarantee of physical capacity.
 
+### Comparing spare memory after a repair
+
+Use `cluster.efe_pear_gspo_packing.compare_host_margins(lengths, order, budgets=limits, sampled_free=free, reserve=extra, target=goal, preview=True)`. Supply the same complete lengths, original order and four planning limits as above. Give four free-memory samples in matching host order, an extra reserve and a target, all in positive bytes. Each effective limit is the smaller of the planning limit and the sample minus the reserve and one more byte.
+
+The comparison first recomputes the budget repair. An order that already fits stays unchanged. After a repair, each batch can make up to 12 exchanges of one or two histories between its tightest host and a peer. Each exchange increases the smaller of those two margins. Equal gains favor fewer histories, then earlier hosts and slots. The search stops at the target or when no exchange helps. It preserves the episode IDs, token total and longest history of each batch.
+
+The default result is `None`. A preview returns the repaired and proposed orders, 64 planned charges and their requirements including the reserve. The four margins for each order use the samples minus peak requirements. An unavailable repair, insufficient sampled headroom or a decrease in the minimum sampled margin raises `ValueError`. See `margin_example()` in `test_pear_gspo_sequence.py`. The target is a stopping rule. These estimates cannot establish current physical capacity.
+
 ## Rollout experiments
 
 `cluster.efe_pear_rollout_replay.replay` takes ordered LIBERO group dictionaries with a group UID, dispatch ordinal, logical route slot, eight indexed draw durations in seconds and a Boolean usability verdict. Use `primary`, `peer1`, `peer2`, and `peer3` as logical slots. Pass the frozen prefix using `prior_groups`, `prior_usable`, and `first_ordinal`. The replay waits for all eight releases before consulting the verdict. It limits outstanding groups to 16, draws per host to 16 and draws per replica to four. Elapsed seconds are a model of the supplied trace.

@@ -374,3 +374,117 @@ def compare_host_budgets(lengths, order, *, budgets, preview=False):
         "proposed charge exceeds host budget",
     )
     return dict(report, proposed_order=proposal, proposed_peaks=peaks(final))
+
+
+def _margin_exchange(costs, spare):
+    """Choose the biggest strict improvement in the tighter host's margin."""
+    from itertools import combinations, product
+
+    def groups(host, size):
+        for slots in combinations(range(8 * host, 8 * host + 8), size):
+            yield slots, sum(costs[i] for i in slots)
+
+    tight = spare.index(min(spare))
+    best = None
+    for peer, room in enumerate(spare):
+        gap = room - spare[tight]
+        if gap <= 0:
+            continue
+        for size in (1, 2):
+            for (left, a), (right, b) in product(
+                groups(tight, size), groups(peer, size)
+            ):
+                shift = a - b
+                gain = min(shift, gap - shift)
+                if gain > 0:
+                    # For equal gains prefer fewer moves, then host and slot order.
+                    score = (-gain, size, peer, left, right)
+                    if best is None or score < best:
+                        best = score
+    return None if best is None else best[-2:]
+
+
+def compare_host_margins(
+    lengths, order, *, budgets, sampled_free, reserve, target, preview=False
+):
+    """Preview extra room after a budget repair. All memory inputs are bytes.
+
+    The target stops the search. It is not a guarantee of physical capacity.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    need(
+        isinstance(sampled_free, (list, tuple))
+        and len(sampled_free) == 4
+        and all(type(n) is int and n > 0 for n in (*sampled_free, reserve, target)),
+        "expected four positive samples, a reserve and a target in bytes",
+    )
+    first = compare_host_budgets(lengths, order, budgets=budgets, preview=True)
+    baseline = first["proposed_order"]
+    need(baseline is not None, first["reason"])
+    # Keep one byte beyond the reserve even when the planning cap is higher.
+    caps = [
+        min(limit, free - reserve - 1)
+        for limit, free in zip(budgets, sampled_free, strict=True)
+    ]
+    repaired = baseline != list(order)
+    costs = [variable_bytes(n) for n in lengths]
+
+    def charges(ids):
+        return [
+            node_peak([lengths[i] for i in ids[start : start + 8]])
+            for start in range(0, 32, 8)
+        ]
+
+    def spare(loads):
+        return [cap - load for cap, load in zip(caps, loads, strict=True)]
+
+    proposal = []
+    planned = []
+    initial_total = 0
+    for start in range(0, 512, 32):
+        batch = baseline[start : start + 32]
+        loads = charges(batch)
+        initial_total += sum(loads)
+        room = spare(loads)
+        minimum = min(room)
+        need(minimum >= 0, "budget repair lacks sampled headroom")
+        for _ in range(12):
+            if not repaired or min(room) >= target:
+                break
+            move = _margin_exchange([costs[i] for i in batch], room)
+            if move is None:
+                break
+            for i, j in zip(*move, strict=True):
+                batch[i], batch[j] = batch[j], batch[i]
+            loads = charges(batch)
+            room = spare(loads)
+        need(
+            sorted(batch) == sorted(order[start : start + 32]),
+            "changed batch membership",
+        )
+        need(min(room) >= minimum, "reduced minimum batch margin")
+        proposal.extend(batch)
+        planned.extend(loads)
+
+    def margins(peaks):
+        return [
+            free - reserve - peak
+            for free, peak in zip(sampled_free, peaks, strict=True)
+        ]
+
+    need(sum(planned) == initial_total, "changed total host charge")
+    peaks = [max(planned[host::4]) for host in range(4)]
+    before = margins(first["proposed_peaks"])
+    after = margins(peaks)
+    need(min(after) >= min(before) > 0, "reduced minimum sampled margin")
+    return {
+        "planning_only": True,
+        "baseline_order": baseline,
+        "proposed_order": proposal,
+        "planned_bytes": planned,
+        "required_bytes": [n + reserve for n in planned],
+        "initial_margin_bytes": before,
+        "proposed_margin_bytes": after,
+    }

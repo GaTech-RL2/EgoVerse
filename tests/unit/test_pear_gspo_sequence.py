@@ -465,3 +465,160 @@ def test_host_budgets_reject_invalid_inputs(key, value):
     args[key] = value
     with pytest.raises(ValueError):
         p.compare_host_budgets(**args, preview=True)
+
+
+def margin_example(peer):
+    # All lengths are in the same chunk. One token changes the charge by one unit.
+    unit = p.variable_bytes(10) - p.variable_bytes(9)
+    reserve = 7
+    batch = [10] * 8 + [9] * 8 + peer * 2
+    budgets = [
+        p.node_peak([10] * 8) - unit,
+        p.node_peak([9] * 8) + unit,
+        p.node_peak(peer) + 4 * unit,
+        p.node_peak(peer) + 4 * unit,
+    ]
+    return {
+        "lengths": batch[::-1] * 16,
+        "order": list(reversed(range(512))),
+        "budgets": budgets,
+        "sampled_free": [n + reserve + 1 for n in budgets],
+        "reserve": reserve,
+        "target": 2 * unit,
+    }
+
+
+@pytest.mark.parametrize(
+    ("peer", "swaps"),
+    [
+        ([8] + [12] * 7, [(1, 16), (8, 24)]),
+        # A pair can transfer the same charge. Prefer the single swap.
+        ([8] + [10] * 7, [(1, 16), (8, 24)]),
+        ([5, 11] + [12] * 6, [(0, 16), (1, 18), (8, 24), (9, 26)]),
+    ],
+)
+def test_host_margins_preserve_batches_and_break_ties_by_host_then_slot(peer, swaps):
+    packet = margin_example(peer)
+    lengths, order = packet["lengths"], packet["order"]
+    base = p.compare_host_budgets(
+        lengths, order, budgets=packet["budgets"], preview=True
+    )
+    result = p.compare_host_margins(**packet, preview=True)
+    assert packet == margin_example(peer)
+    assert result == p.compare_host_margins(**packet, preview=True)
+    assert result["planning_only"] is True
+    assert result["baseline_order"] == base["proposed_order"] != order
+    assert min(result["initial_margin_bytes"]) == 1
+    assert min(result["proposed_margin_bytes"]) == packet["target"] + 1
+    proposal = result["proposed_order"]
+    assert sorted(proposal) == list(range(512))
+    for start in range(0, 512, 32):
+        before = order[start : start + 32]
+        after = proposal[start : start + 32]
+        expected = result["baseline_order"][start : start + 32]
+        for i, j in swaps:
+            expected[i], expected[j] = expected[j], expected[i]
+        assert after == expected
+        assert sorted(before) == sorted(after)
+        for aggregate in (sum, max):
+            assert aggregate(lengths[i] for i in before) == aggregate(
+                lengths[i] for i in after
+            )
+
+    def charges(ids):
+        return [
+            p.node_peak([lengths[i] for i in ids[k : k + 8]]) for k in range(0, 512, 8)
+        ]
+
+    planned = result["planned_bytes"]
+    assert planned == charges(proposal)
+    assert sum(planned) == sum(charges(order))
+    assert result["required_bytes"] == [n + packet["reserve"] for n in planned]
+    for k, required in enumerate(result["required_bytes"]):
+        assert required < packet["sampled_free"][k % 4]
+        assert planned[k] <= packet["budgets"][k % 4]
+
+
+def test_host_margins_are_opt_in_and_do_not_change_a_fitting_order():
+    packet = margin_example([8] + [12] * 7)
+    limit = p.NODE_LIMIT
+    assert p.compare_host_margins(**packet) is None
+    with pytest.raises(ValueError, match="literal preview"):
+        p.compare_host_margins(**packet, preview=1)
+    # This order fits, even though its minimum margin is below the target.
+    packet["order"] = p.compare_host_margins(**packet, preview=True)["baseline_order"]
+    result = p.compare_host_margins(**packet, preview=True)
+    assert result["proposed_order"] == result["baseline_order"] == packet["order"]
+    assert result["proposed_margin_bytes"] == result["initial_margin_bytes"]
+    assert p.NODE_LIMIT == limit
+
+
+def test_host_margins_keep_the_repair_when_no_exchange_helps():
+    packet = margin_example([12] * 8)
+    result = p.compare_host_margins(**packet, preview=True)
+    assert result["proposed_order"] == result["baseline_order"] != packet["order"]
+    assert result["proposed_margin_bytes"] == result["initial_margin_bytes"]
+
+
+def test_host_margins_leave_high_margin_batches_untouched():
+    packet = margin_example([8] + [12] * 7)
+    packet["lengths"][:-32] = [1] * 480
+    result = p.compare_host_margins(**packet, preview=True)
+    assert result["proposed_order"][:32] != result["baseline_order"][:32]
+    assert result["proposed_order"][32:] == packet["order"][32:]
+
+
+def test_host_margins_never_reduce_spare_room_in_an_already_valid_batch():
+    packet = margin_example([8] + [12] * 7)
+    baseline = p.compare_host_margins(**packet, preview=True)["baseline_order"]
+    packet["order"][32:] = baseline[32:]
+    result = p.compare_host_margins(**packet, preview=True)
+    assert result["baseline_order"] == baseline
+
+    def minimum(order, start):
+        return min(
+            cap - p.node_peak([packet["lengths"][i] for i in order[j : j + 8]])
+            for cap, j in zip(
+                packet["budgets"], range(start, start + 32, 8), strict=True
+            )
+        )
+
+    for offset in range(32, 512, 32):
+        assert (
+            minimum(result["proposed_order"], offset)
+            >= minimum(packet["order"], offset)
+            >= 0
+        )
+
+
+def test_host_margins_require_strict_headroom_and_reject_sampled_regression():
+    packet = margin_example([8] + [12] * 7)
+    packet["sampled_free"][0] -= 1
+    with pytest.raises(ValueError, match="sampled headroom"):
+        p.compare_host_margins(**packet, preview=True)
+    # The margin under the planning caps improves, but the tightest sample would lose room.
+    packet = margin_example([8] + [12] * 7)
+    for j in (0, 1, 3):
+        packet["sampled_free"][j] += 10 * packet["target"]
+    with pytest.raises(ValueError, match="sampled margin"):
+        p.compare_host_margins(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("budgets", [1] * 4),
+        ("order", [0] * 512),
+        ("lengths", [1] * 511 + [True]),
+        ("target", 0),
+        ("target", True),
+        ("reserve", 1.0),
+        ("sampled_free", [1] * 3),
+        ("sampled_free", [1, 2, 3, False]),
+    ],
+)
+def test_host_margins_require_valid_inputs_and_a_complete_repair(key, bad):
+    packet = margin_example([8] + [12] * 7)
+    packet[key] = bad
+    with pytest.raises(ValueError):
+        p.compare_host_margins(**packet, preview=True)
