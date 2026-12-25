@@ -141,3 +141,11 @@ Use `matched` for observed panels. Give each checkpoint one input. The report re
 The report displays graded and ungraded coverage while a panel runs. At 297 grades it still waits for an independent audit. The audit checks the final summary against the observer, the supplied proof and one bounded gzip ledger. The ledger must contain one distinct episode per reset in split order. Binary grades, task successes, generated token totals and the 30-task mean must agree. The check compares evidence digests without opening episode files.
 
 A failed optional receipt appears as unverified. It cannot add a score to trends, task comparisons or CSV downloads. Other valid panels remain visible. For strict validation of one panel, call `tracking.pear_matched_evaluation.matched_evaluation(split_bytes, **panel)` directly. The function returns coverage and an optional scored result, and raises `ValueError` for inconsistent evidence.
+
+### Comparing evaluation plans before the first reset
+
+Use `tracking.pear_matched_evaluation.compare_startup_plans(original, proposed, status, preview=True)` for two independently authenticated plans and the stopped attempt’s status. Supply normalized records as in `startup_plans()` in `test_pear_matched_evaluation.py`. Use opaque IDs for the original review, the two manifests and the evaluation bindings. Express deadlines as numbers on the same clock.
+
+The proposed manifest must be new and refer back to the original review. The fixed policy 15 panel, deadline, ordered worker roster and single-launch limit must stay unchanged. The status must identify the original host and confirm packing. Supply explicit status evidence for all 16 workers. Set `workers_idle` only from verified worker observations. Missing progress or summary fields cannot establish that no reset occurred. Each must explicitly contain `None`, with zero resets, no pending work and no active assignments.
+
+The default result is `None`. A successful preview returns `panel_unchanged`. This compares supplied records only. It gives no launch permission or score. The caller must verify the underlying files, cause of the stop and completeness of the observations. Terminal grades still require the independent audit above.

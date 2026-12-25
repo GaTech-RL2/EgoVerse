@@ -266,3 +266,97 @@ def matched_evaluation(split_bytes, **panel):
         zlib.error,
     ) as exc:
         raise ValueError("invalid matched evaluation receipt") from exc
+
+
+def compare_startup_plans(original, proposed, status, *, preview=False):
+    """Compare normalized evaluation records before the first reset.
+
+    The caller authenticates both plans and the stopped attempt independently.
+    A match gives no score or permission to start another attempt.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+
+    def identifier(value):
+        return type(value) is str and value == value.strip() and bool(value)
+
+    def zero(value):
+        return type(value) is int and value == 0
+
+    need(
+        all(isinstance(record, dict) for record in (original, proposed, status)),
+        "expected evaluation records",
+    )
+    review = original.get("review")
+    manifest = original.get("manifest")
+    need(
+        identifier(review)
+        and status.get("review") == proposed.get("predecessor") == review
+        and identifier(manifest)
+        and status.get("manifest") == manifest
+        and identifier(proposed.get("manifest"))
+        and proposed["manifest"] != manifest,
+        "different predecessor or unchanged manifest",
+    )
+    for key in (
+        "workflow",
+        "host",
+        "owner",
+        "placement",
+        "simulator",
+        "result",
+        "proof",
+    ):
+        need(
+            identifier(original.get(key)) and proposed.get(key) == original[key],
+            f"different evaluation {key}",
+        )
+    for plan in (original, proposed):
+        need(
+            type(plan.get("step")) is int
+            and plan["step"] == 15
+            and plan.get("split") == fixed.SPLIT
+            and number(plan.get("deadline"))
+            and plan["deadline"] > 0
+            and type(plan.get("max_launches")) is int
+            and plan["max_launches"] == 1
+            and plan.get("training") is False,
+            "expected the fixed policy 15 evaluation",
+        )
+    workers = original.get("workers")
+    need(
+        proposed["deadline"] == original["deadline"]
+        and isinstance(workers, list)
+        and len(workers) == 16
+        and all(identifier(worker) for worker in workers)
+        and proposed.get("workers") == workers,
+        "different deadline or worker roster",
+    )
+    need(
+        status.get("identity") == original["host"] and status.get("packed") is True,
+        "unconfirmed host identity or packing",
+    )
+    counts = status.get("worker_counts")
+    need(
+        status.get("stopped") is True
+        and "progress" in status
+        and status["progress"] is None
+        and "summary" in status
+        and status["summary"] is None
+        and status.get("workers_idle") is True
+        and status.get("active") == [None] * 16
+        and zero(status.get("pending"))
+        and isinstance(counts, list)
+        and len(counts) == 16
+        and all(map(zero, counts))
+        and zero(proposed.get("previous_resets")),
+        "expected a stopped attempt with no reset activity",
+    )
+    need(
+        zero(proposed.get("optimizer_calls"))
+        and proposed.get("policy_ack") is False
+        and proposed.get("retry") is False,
+        "unexpected optimizer, acknowledgement or retry",
+    )
+    return "panel_unchanged"

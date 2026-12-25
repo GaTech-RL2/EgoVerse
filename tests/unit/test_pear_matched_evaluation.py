@@ -384,3 +384,155 @@ def test_changed_split_cannot_confer_credit(monkeypatch):
     data = dashboard.snapshot(split_bytes=split + b" ", matched=[panel])
     assert not data["evaluations"] and data["matched"][0]["state"] == "unverified"
     assert not data["trends"]
+
+
+def startup_plans():
+    panel = {
+        "workflow": "study",
+        "host": "place",
+        "owner": "team",
+        "placement": "layout",
+        "simulator": "environment",
+        "result": "grades",
+        "proof": "audit",
+        "step": 15,
+        "split": fixed.SPLIT,
+        "deadline": 100,
+        "workers": [f"slot-{i}" for i in range(16)],
+        "training": False,
+        "max_launches": 1,
+    }
+    original = dict(panel, review="plan", manifest="first")
+    proposed = dict(
+        panel,
+        workers=panel["workers"].copy(),
+        predecessor="plan",
+        manifest="second",
+        previous_resets=0,
+        optimizer_calls=0,
+        policy_ack=False,
+        retry=False,
+    )
+    status = {
+        "review": "plan",
+        "manifest": "first",
+        "identity": "place",
+        "packed": True,
+        "stopped": True,
+        "progress": None,
+        "summary": None,
+        "pending": 0,
+        "worker_counts": [0] * 16,
+        "active": [None] * 16,
+        "workers_idle": True,
+    }
+    return original, proposed, status
+
+
+def test_startup_plans_compare_only_on_request_and_preserve_inputs():
+    records = startup_plans()
+    assert audit.compare_startup_plans(*records) is None
+    with pytest.raises(ValueError, match="literal preview"):
+        audit.compare_startup_plans(*records, preview=1)
+    for _ in range(2):
+        assert audit.compare_startup_plans(*records, preview=True) == "panel_unchanged"
+        assert records == startup_plans()
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["workflow", "host", "owner", "placement", "simulator", "result", "proof"],
+)
+def test_startup_plans_preserve_panel_bindings(field):
+    original, proposed, status = startup_plans()
+    proposed[field] = "different"
+    with pytest.raises(ValueError, match=field):
+        audit.compare_startup_plans(original, proposed, status, preview=True)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("step", 14),
+        ("step", 15.0),
+        ("split", "another panel"),
+        ("max_launches", 2),
+        ("max_launches", True),
+        ("training", True),
+        ("training", 0),
+        ("deadline", float("inf")),
+    ],
+)
+def test_startup_plans_reject_invalid_agreement(field, value):
+    original, proposed, status = startup_plans()
+    original[field] = proposed[field] = value
+    with pytest.raises(ValueError, match="fixed policy"):
+        audit.compare_startup_plans(original, proposed, status, preview=True)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("predecessor", "other", "predecessor"),
+        ("manifest", "first", "manifest"),
+        ("manifest", "", "manifest"),
+        ("manifest", "first ", "manifest"),
+        ("deadline", 101, "deadline"),
+        ("previous_resets", 1, "reset"),
+        ("previous_resets", False, "reset"),
+        ("optimizer_calls", 1, "optimizer"),
+        ("optimizer_calls", False, "optimizer"),
+        ("policy_ack", True, "acknowledgement"),
+        ("retry", True, "retry"),
+    ],
+)
+def test_startup_plans_reject_changed_proposal(field, value, error):
+    original, proposed, status = startup_plans()
+    proposed[field] = value
+    with pytest.raises(ValueError, match=error):
+        audit.compare_startup_plans(original, proposed, status, preview=True)
+
+
+def test_startup_plans_preserve_the_complete_ordered_roster():
+    original, proposed, status = startup_plans()
+    proposed["workers"].reverse()
+    with pytest.raises(ValueError, match="worker roster"):
+        audit.compare_startup_plans(original, proposed, status, preview=True)
+    proposed["workers"] = original["workers"] = original["workers"][:-1]
+    with pytest.raises(ValueError, match="worker roster"):
+        audit.compare_startup_plans(original, proposed, status, preview=True)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("review", "other"),
+        ("manifest", "other"),
+        ("identity", "other"),
+        ("packed", False),
+        ("stopped", False),
+        ("progress", {}),
+        ("summary", {}),
+        ("pending", 1),
+        ("pending", False),
+        ("workers_idle", False),
+        ("active", [None] * 15 + ["active"]),
+        ("worker_counts", [0] * 15),
+        ("worker_counts", [0] * 15 + [1]),
+        ("worker_counts", [0] * 15 + [False]),
+    ],
+)
+def test_startup_plans_reject_conflicting_or_absent_status(field, value):
+    original, proposed, status = startup_plans()
+    status[field] = value
+    if field in {"review", "manifest"}:
+        error = "predecessor"
+    elif field in {"identity", "packed"}:
+        error = "host identity or packing"
+    else:
+        error = "reset activity"
+    with pytest.raises(ValueError, match=error):
+        audit.compare_startup_plans(original, proposed, status, preview=True)
+    del status[field]
+    with pytest.raises(ValueError, match=error):
+        audit.compare_startup_plans(original, proposed, status, preview=True)
