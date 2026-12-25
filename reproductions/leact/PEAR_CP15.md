@@ -42,6 +42,16 @@ The default result is `None`. A preview returns the repaired and proposed orders
 
 `authorize_mirror` defaults to disabled. An explicit experiment checks the next assignment against a separately supplied `Scope`, the owner and a simultaneous local release ledger. A successful result is the string `simulate`. It supplies no dispatch authority.
 
+### Comparing rollout host counts
+
+Use `cluster.efe_pear_rollout_replay.compare_rollout_hosts(**trace, preview=True)` with the synthetic `host_window()` example in `test_pear_rollout_replay.py`. The default is disabled. Supply an ordered window of complete groups with the same prefix counts and ordinals as above. Each group needs a unique ID, a Boolean verdict and eight indexed draws with distinct `episode_id` values and positive durations. A window may end below 56 usable groups. Missing draws, gaps in dispatch order or work beyond the quota raise `ValueError`.
+
+Set `baseline_hosts` and `hosts` to whole counts from 1 to 28. Each ready host contributes room for two groups. Extra hosts join after `delay_s` seconds without moving active work. The proposed `stretch` factor of at least one multiplies all group times. Each group takes as long as its slowest draw and reserves one place in the usable quota until its verdict arrives. All simultaneous completions count before the next issue.
+
+Supply `task_probabilities` keyed by completed prefix length. Each value maps the same task names to probabilities summing to one. A gap holds back the prefix even if later groups finish first. The report compares the distributions seen at each issue, counts total variation distances above a trillionth and averages the distances across all groups.
+
+Positive `seconds_saved` means the proposed replay ended sooner. Both replays reuse the same draws and verdicts. The model assumes interchangeable hosts, ignores specific routes and cannot predict new samples, verify worker readiness or measure live speedup.
+
 ### Before the first replacement
 
 Use `cluster.efe_pear_rollout_replay.initial_window_bounds(assignments, workers, peers)` only while the initial two groups per slot stay assigned. Authenticate the original assignments, owner, policy and observations independently. Map each opaque group ID to a logical slot such as `primary` or `peer1`. Provide one time-ordered fleet sequence of `Occupancy` samples in `workers` and a separate sequence for each non-primary slot in `peers`.

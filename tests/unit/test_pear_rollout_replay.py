@@ -583,3 +583,160 @@ def test_initial_window_requires_every_stream_and_the_same_owners():
     slots.update(A="peer1", C="primary")
     with pytest.raises(ValueError):
         g.initial_window_bounds(slots, workers, peers)
+
+
+def host_window(times=(4, 4, 4, 4), *, prior=3, usable=1):
+    rows = []
+    for i, seconds in enumerate(times):
+        row = group(60 + i, "primary")
+        for j, draw in enumerate(row["episodes"]):
+            draw["episode_id"] = f"draw-{i}-{j}"
+            draw["seconds"] = seconds if j == 6 else 0.5
+        rows.append(row)
+    return dict(
+        rows=rows,
+        baseline_hosts=1,
+        hosts=2,
+        prior_groups=prior,
+        prior_usable=usable,
+        first_ordinal=60,
+        task_probabilities={
+            n: {"left": float(n == prior), "right": float(n != prior)}
+            for n in range(prior, prior + len(rows))
+        },
+    )
+
+
+def test_host_window_is_opt_in_and_preserves_the_trace():
+    example = host_window()
+    before = deepcopy(example)
+    assert g.compare_rollout_hosts(**example) is None
+    with pytest.raises(ValueError, match="preview"):
+        g.compare_rollout_hosts(**example, preview=1)
+    report = g.compare_rollout_hosts(**example, preview=True)
+    assert report == g.compare_rollout_hosts(**example, preview=True)
+    assert example == before and report["planning_only"] is True
+    assert report["baseline"] == dict(
+        hosts=1,
+        issued_prefix=[3, 3, 5, 5],
+        elapsed_s=8,
+        peak_groups=2,
+        peak_usable_plus_active=5,
+        eligible_added=4,
+    )
+    assert report["proposed"] == dict(
+        hosts=2,
+        issued_prefix=[3, 3, 3, 3],
+        elapsed_s=4,
+        peak_groups=4,
+        peak_usable_plus_active=5,
+        eligible_added=4,
+    )
+    assert report["seconds_saved"] == 4
+    assert report["changed_distributions"] == 2
+    assert report["mean_total_variation"] == 0.5
+
+
+@pytest.mark.parametrize(
+    ("delay", "elapsed", "prefix", "peak"),
+    [
+        (2, 6, [3, 3, 3, 3], 4),
+        (4, 8, [3, 3, 5, 5], 2),
+        (6, 8, [3, 3, 5, 5], 2),
+        (20, 8, [3, 3, 5, 5], 2),
+    ],
+)
+def test_host_window_readiness_never_moves_active_groups(delay, elapsed, prefix, peak):
+    report = g.compare_rollout_hosts(**host_window(), delay_s=delay, preview=True)
+    assert report["proposed"]["elapsed_s"] == elapsed
+    assert report["proposed"]["issued_prefix"] == prefix
+    assert report["proposed"]["peak_groups"] == peak
+    assert report["baseline"]["elapsed_s"] == 8
+
+
+def test_host_window_releases_ties_before_using_new_capacity():
+    trace = host_window((4,) * 6)
+    result = g.compare_rollout_hosts(**trace, delay_s=4, preview=True)
+    assert result["baseline"]["issued_prefix"] == [3, 3, 5, 5, 7, 7]
+    assert result["proposed"]["issued_prefix"] == [3, 3, 5, 5, 5, 5]
+    assert result["seconds_saved"] == 4
+    # Distinct prefixes can have identical task probabilities.
+    assert result["changed_distributions"] == result["mean_total_variation"] == 0
+
+
+def test_host_window_keeps_the_first_gap_and_can_model_a_slowdown():
+    result = g.compare_rollout_hosts(
+        **host_window((10, 1, 1, 1)), stretch=2, preview=True
+    )
+    assert result["baseline"]["issued_prefix"] == [3] * 4
+    assert result["proposed"]["elapsed_s"] == 20
+    assert result["seconds_saved"] == -10
+    assert result["baseline"]["eligible_added"] == 4
+
+
+def test_host_window_fewer_hosts_are_available_immediately():
+    trace = host_window()
+    trace.update(baseline_hosts=2, hosts=1)
+    result = g.compare_rollout_hosts(**trace, delay_s=10, preview=True)
+    assert result["proposed"]["peak_groups"] == 2
+    assert result["seconds_saved"] == -4
+
+
+def test_host_window_reserves_quota_until_each_verdict():
+    trace = host_window((2, 3, 5), prior=55, usable=55)
+    for row in trace["rows"][:2]:
+        row["filter"]["usable"] = False
+    result = g.compare_rollout_hosts(**trace, preview=True)
+    for scenario in (result["baseline"], result["proposed"]):
+        assert scenario["issued_prefix"] == [55, 56, 57]
+        assert scenario["elapsed_s"] == 10
+        assert scenario["peak_usable_plus_active"] == 56
+        assert scenario["peak_groups"] == scenario["eligible_added"] == 1
+    trace["rows"][0]["filter"]["usable"] = True
+    with pytest.raises(ValueError, match="quota"):
+        g.compare_rollout_hosts(**trace, preview=True)
+
+
+def test_host_window_can_fill_the_quota_in_one_wave():
+    trace = host_window((2,) * 56, prior=0, usable=0)
+    trace["hosts"] = 28
+    result = g.compare_rollout_hosts(**trace, preview=True)
+    assert result["proposed"]["eligible_added"] == 56
+    assert result["proposed"]["peak_groups"] == 56
+    assert result["proposed"]["elapsed_s"] == 2
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda x: x["rows"].clear(),
+        lambda x: x["rows"][1].update(group_uid=x["rows"][0]["group_uid"]),
+        lambda x: x["rows"][1].update(routing_dispatch_ordinal=70),
+        lambda x: x["rows"][0]["episodes"].pop(),
+        lambda x: x["rows"][0]["episodes"][1].update(sample_index=0),
+        lambda x: x["rows"][1]["episodes"][1].update(episode_id="draw-0-0"),
+        lambda x: x["rows"][0]["episodes"][1].pop("episode_id"),
+        lambda x: x["rows"][1]["episodes"][0].update(seconds=False),
+        lambda x: x["rows"][1]["episodes"][0].update(seconds=0),
+        lambda x: x["rows"][1]["episodes"][0].update(seconds=float("inf")),
+        lambda x: x["rows"][0].pop("filter"),
+        lambda x: x["rows"][0]["filter"].update(usable=1),
+        lambda x: x["task_probabilities"].pop(5),
+        lambda x: x["task_probabilities"][5].update(extra=0),
+        lambda x: x["task_probabilities"][5].update(left=0.3),
+        lambda x: x["task_probabilities"][5].update(left=float("nan")),
+        lambda x: x.update(prior_usable=4),
+        lambda x: x.update(baseline_hosts=True),
+        lambda x: x.update(hosts=29),
+        lambda x: x.update(hosts=0),
+        lambda x: x.update(stretch=0.5),
+        lambda x: x.update(stretch=float("inf")),
+        lambda x: x.update(delay_s=-1),
+        lambda x: x.update(delay_s=float("nan")),
+    ],
+)
+def test_host_window_rejects_incomplete_or_invalid_inputs(mutate):
+    trace = host_window()
+    mutate(trace)
+    with pytest.raises(ValueError):
+        g.compare_rollout_hosts(**trace, preview=True)

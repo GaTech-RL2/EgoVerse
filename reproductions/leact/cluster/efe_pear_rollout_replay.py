@@ -745,3 +745,177 @@ def initial_window_bounds(assignments, workers, peers):
         free_lane_share_max=upper / budget,
         peer_fit_seconds_min=fit,
     )
+
+
+def _trace_seconds(rows, first_ordinal):
+    """The slowest of eight simultaneous draws sets the group duration."""
+    require(isinstance(rows, (tuple, list)) and rows, "empty rollout window")
+    groups, draws = set(), set()
+    durations = []
+    for expected, row in enumerate(rows, start=first_ordinal):
+        require(isinstance(row, dict), "invalid group")
+        uid = row.get("group_uid")
+        ordinal = row.get("routing_dispatch_ordinal")
+        require(
+            type(uid) is str
+            and uid
+            and uid not in groups
+            and type(ordinal) is int
+            and ordinal == expected,
+            "duplicate or out-of-order group",
+        )
+        groups.add(uid)
+        episodes = row.get("episodes")
+        require(
+            isinstance(episodes, (list, tuple)) and len(episodes) == SIZE,
+            "incomplete group",
+        )
+        by_index = {}
+        for episode in episodes:
+            require(isinstance(episode, dict), "invalid draw")
+            key = episode.get("episode_id")
+            index = episode.get("sample_index")
+            seconds = episode.get("seconds")
+            require(
+                type(key) is str
+                and key
+                and key not in draws
+                and type(index) is int
+                and 0 <= index < SIZE
+                and index not in by_index,
+                "duplicate or invalid draw",
+            )
+            require(_finite_number(seconds) and seconds > 0, "invalid duration")
+            draws.add(key)
+            by_index[index] = seconds
+        durations.append(max(by_index.values()))
+    return durations
+
+
+def _finite_number(value):
+    try:
+        return type(value) in (int, float) and isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _host_window(
+    rows, durations, prior_groups, prior_usable, initial, hosts, delay, scale
+):
+    from heapq import heappop, heappush
+
+    ready = min(initial, hosts)
+    active, prefixes = [], []
+    usable = prior_usable
+    peak = quota_peak = 0
+    clock = 0.0
+    while active or len(prefixes) < len(rows):
+        if clock >= delay:
+            ready = hosts
+        while len(prefixes) < len(rows) and len(active) < min(2 * ready, 56 - usable):
+            index = len(prefixes)
+            # A finished group beyond the first gap cannot extend the prefix.
+            first_open = min((i for _, i in active), default=index)
+            prefixes.append(prior_groups + first_open)
+            finish = clock + float(durations[index]) * float(scale)
+            require(isfinite(finish) and finish > clock, "invalid completion time")
+            heappush(active, (finish, index))
+        require(active, "trace continues past the usable quota")
+        peak = max(peak, len(active))
+        quota_peak = max(quota_peak, usable + len(active))
+        clock = active[0][0]
+        if ready < hosts and delay < clock:
+            clock = delay
+            continue
+        # All ties release together, before any more groups can start.
+        while active and active[0][0] == clock:
+            _, done = heappop(active)
+            verdict = rows[done].get("filter")
+            require(
+                isinstance(verdict, dict) and type(verdict.get("usable")) is bool,
+                "missing group verdict",
+            )
+            usable += verdict["usable"]
+    return dict(
+        hosts=hosts,
+        elapsed_s=clock,
+        issued_prefix=prefixes,
+        peak_groups=peak,
+        peak_usable_plus_active=quota_peak,
+        eligible_added=usable - prior_usable,
+    )
+
+
+def compare_rollout_hosts(
+    rows,
+    *,
+    baseline_hosts,
+    hosts,
+    prior_groups,
+    prior_usable,
+    first_ordinal,
+    task_probabilities,
+    delay_s=0.0,
+    stretch=1.0,
+    preview=False,
+):
+    """Compare two host counts on a fixed group window without changing routes.
+
+    The supplied distributions describe selection after each complete prefix.
+    Durations and saved grades stay fixed except for the proposed time factor.
+    """
+    require(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    require(
+        all(type(n) is int and 1 <= n <= 28 for n in (baseline_hosts, hosts)),
+        "invalid host count",
+    )
+    require(
+        type(prior_groups) is type(prior_usable) is type(first_ordinal) is int
+        and 0 <= prior_usable <= prior_groups <= first_ordinal
+        and prior_usable < 56,
+        "invalid rollout prefix",
+    )
+    require(
+        _finite_number(delay_s)
+        and delay_s >= 0
+        and _finite_number(stretch)
+        and stretch >= 1,
+        "invalid delay or stretch",
+    )
+    durations = _trace_seconds(rows, first_ordinal)
+    args = rows, durations, prior_groups, prior_usable, baseline_hosts
+    baseline = _host_window(*args, baseline_hosts, 0.0, 1.0)
+    proposed = _host_window(*args, hosts, float(delay_s), stretch)
+
+    require(
+        isinstance(task_probabilities, dict)
+        and all(type(n) is int for n in task_probabilities),
+        "expected probabilities by prefix",
+    )
+    tasks = None
+    for n in set(baseline["issued_prefix"]) | set(proposed["issued_prefix"]):
+        table = task_probabilities.get(n)
+        require(isinstance(table, dict) and table, "missing prefix distribution")
+        if tasks is None:
+            tasks = table.keys()
+        require(
+            table.keys() == tasks
+            and all(type(k) is str and k for k in table)
+            and all(_finite_number(p) and 0 <= p <= 1 for p in table.values())
+            and abs(math.fsum(table.values()) - 1) <= 1e-12,
+            "inconsistent task probabilities",
+        )
+    differences = []
+    for a, b in zip(baseline["issued_prefix"], proposed["issued_prefix"], strict=True):
+        left, right = task_probabilities[a], task_probabilities[b]
+        differences.append(0.5 * math.fsum(abs(left[k] - right[k]) for k in left))
+    return dict(
+        planning_only=True,
+        baseline=baseline,
+        proposed=proposed,
+        seconds_saved=baseline["elapsed_s"] - proposed["elapsed_s"],
+        changed_distributions=sum(d > 1e-12 for d in differences),
+        mean_total_variation=math.fsum(differences) / len(rows),
+    )
