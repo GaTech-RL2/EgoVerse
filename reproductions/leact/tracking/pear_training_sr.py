@@ -445,6 +445,19 @@ def _settled_group(group, policy, ids, rejection, sibling_closures=None):
     return result
 
 
+def _assignment(group):
+    """Recover the original inflight assignment without completion fields."""
+    annotations = {
+        "episodes",
+        "filter",
+        "native_lane_release_verified",
+        "rollout_verified_reference",
+    }
+    original = {k: v for k, v in group.items() if k not in annotations}
+    original["status"] = "inflight"
+    return original
+
+
 def settlement(
     before,
     after,
@@ -514,12 +527,6 @@ def settlement(
     finishes = []
     suites = {LIB: [], REASON: []}
     available, previous = {}, {}
-    annotations = {
-        "episodes",
-        "filter",
-        "native_lane_release_verified",
-        "rollout_verified_reference",
-    }
     for index, (uid, group) in enumerate(new.items()):
         suite = group["suite"]
         family = group["family"]
@@ -538,9 +545,10 @@ def settlement(
         if uid in done:
             need(canonical(prior) == canonical(group), "rewritten completed group")
         else:
-            original = {k: v for k, v in group.items() if k not in annotations}
-            original["status"] = "inflight"
-            need(canonical(original) == canonical(prior), "changed inflight assignment")
+            need(
+                canonical(_assignment(group)) == canonical(prior),
+                "changed inflight assignment",
+            )
             disposition = (
                 rejection["finish_disposition"]
                 if uid == held
@@ -569,3 +577,116 @@ def settlement(
         libero=rate(suites[LIB]),
         reasoning=rate(suites[REASON]),
     )
+
+
+def continued_groups(
+    before,
+    settled,
+    continued,
+    *,
+    issued,
+    verified,
+    rejection,
+    prior_episode_ids,
+    prior_ids_sha256,
+    sibling_closures=None,
+    preview=False,
+):
+    """Compare a settled history with a later closed capture before selection.
+
+    The caller authenticates all three captures in order and separately verifies
+    the fresh assignments and completed groups. Only new draws enter the rate.
+    """
+    need(type(preview) is bool, "literal preview flag")
+    if not preview:
+        return None
+    settlement(
+        before,
+        settled,
+        rejection=rejection,
+        prior_episode_ids=prior_episode_ids,
+        prior_ids_sha256=prior_ids_sha256,
+        sibling_closures=sibling_closures,
+        preview=True,
+    )
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+
+    old, groups = settled["groups"], continued["groups"]
+    events = settled["events"]
+    need(
+        all(
+            continued[k] == settled[k]
+            for k in (
+                "lineage_id",
+                "initial_checkpoint_sha256",
+                "policy_snapshot_sha256",
+            )
+        )
+        and continued["old_episode_gradient_or_rng_state_imported"] is False
+        and list(groups)[: len(old)] == list(old)
+        and canonical(continued["events"][: len(events)]) == canonical(events)
+        and all(canonical(groups[k]) == canonical(g) for k, g in old.items())
+        and _event_prefix(continued) == groups.keys(),
+        "changed settlement or unfinished continuation",
+    )
+    fresh = list(groups)[len(old) :]
+
+    def index(records):
+        need(
+            isinstance(records, (list, tuple)) and len(records) == len(fresh) > 0,
+            "expected one record per new group",
+        )
+        by_id = {g["group_uid"]: g for g in records}
+        need(by_id.keys() == set(fresh), "missing, repeated or historical group")
+        return by_id
+
+    assignments, results = index(issued), index(verified)
+    withheld = old[rejection["group_uid"]]["rollout_route"]["slot"]
+    need(type(withheld) is str and withheld, "missing withheld slot")
+    policy = settled["policy_snapshot_sha256"]
+    ids = set(prior_episode_ids)
+    ids.update(e["episode_id"] for g in old.values() for e in g["episodes"])
+    rows = []
+    for ordinal, uid in enumerate(fresh, len(old)):
+        group = groups[uid]
+        route = group["rollout_route"]
+        need(
+            canonical(assignments[uid]) == canonical(_assignment(group))
+            and canonical(results[uid]) == canonical(group)
+            and group["suite"] == LIB
+            and group["family"] == "manipulation"
+            and type(group["group_size"]) is int
+            and group["group_size"] == 8
+            and group["lineage_id"] == settled["lineage_id"]
+            and group["routing_dispatch_ordinal"] == ordinal
+            and group.get("selected", False) is False
+            and group["sampling"]["old_episodes_reused"] is False
+            and route["group_uid"] == uid
+            and route["policy_snapshot_sha256"]
+            == group["policy_snapshot_sha256"]
+            == policy
+            and route["serving_registry_reference"]
+            == group["serving_registry_reference"]
+            and type(route["slot"]) is str
+            and route["slot"]
+            and route["slot"] != withheld,
+            "wrong assignment, verification or route",
+        )
+        rows.append(_settled_group(group, policy, ids, rejection))
+
+    available = dict(settled["available"])
+    added = sum(row["usable"] for row in rows)
+    if added:
+        available["manipulation"] = available.get("manipulation", 0) + added
+    need(
+        canonical(continued["available"]) == canonical(available)
+        and all(
+            event["disposition"] == groups[event["group_uid"]]["filter"]["disposition"]
+            for event in continued["events"][len(events) :]
+            if event["event"] == "finish"
+        ),
+        "changed availability or finish disposition",
+    )
+    return dict(preserved_groups=len(old), usable_groups=added, libero=rate(rows))

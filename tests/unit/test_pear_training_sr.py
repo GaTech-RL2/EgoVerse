@@ -608,3 +608,187 @@ def test_sibling_proof_never_admits_the_group(change):
     change(after["groups"]["two"])
     with pytest.raises(ValueError):
         sr.settlement(before, after, preview=True, **options)
+
+
+def continuation_example(example=sibling_example):
+    before, settled, options = example()
+    current = deepcopy(settled)
+    current["random_state"] = "advanced"
+    issued, verified = [], []
+    for uid in ("fresh", "later"):
+        group = deepcopy(settled["groups"]["one"])
+        group.update(
+            group_uid=uid,
+            routing_dispatch_ordinal=len(current["groups"]),
+            dispatch_index=len(current["events"]),
+            sampling=dict(old_episodes_reused=False),
+            serving_registry_reference="registry",
+            rollout_route=dict(
+                group_uid=uid,
+                slot="retained",
+                policy_snapshot_sha256="policy",
+                serving_registry_reference="registry",
+            ),
+        )
+        current["groups"][uid] = group
+        current["events"].append(dict(event="dispatch", group_uid=uid))
+        assigned = deepcopy(group)
+        assigned["status"] = "inflight"
+        for key in ("episodes", "filter", "native_lane_release_verified"):
+            assigned.pop(key)
+        issued.append(assigned)
+        group["filter"]["group_uid"] = uid
+        for row in group["episodes"]:
+            row.update(group_uid=uid, episode_id=f"{uid}-{row['sample_index']}")
+        if uid == "later":
+            group["episodes"][-1].update(
+                status="infrastructure_error", native_reward=None
+            )
+            group["filter"].update(
+                disposition="excluded",
+                usable=False,
+                infrastructure_ok=False,
+                native_outcomes=None,
+                native_successes=None,
+            )
+
+    for uid in ("later", "fresh"):
+        group = current["groups"][uid]
+        verified.append(deepcopy(group))
+        current["events"].append(
+            dict(
+                event="finish",
+                group_uid=uid,
+                disposition=group["filter"]["disposition"],
+            )
+        )
+    current["available"]["manipulation"] += 1
+    return (before, settled, current), dict(options, issued=issued, verified=verified)
+
+
+@pytest.mark.parametrize("example", [settlement_example, sibling_example])
+def test_continued_groups_count_only_new_draws_before_selection(example):
+    states, options = continuation_example(example)
+    saved = deepcopy((states, options))
+    assert sr.continued_groups(None, None, None, **options) is None
+    with pytest.raises(ValueError):
+        sr.continued_groups(*states, preview=1, **options)
+    assert sr.continued_groups(*states, preview=True, **options) == dict(
+        preserved_groups=3,
+        usable_groups=1,
+        libero=dict(
+            groups=2, successes=2, graded=15, failures=13, ungraded=1, pct=13.333
+        ),
+    )
+    assert (states, options) == saved
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda s: s.update(policy_snapshot_sha256="other"),
+        lambda s: s.update(initial_checkpoint_sha256="other"),
+        lambda s: s.update(lineage_id="foreign"),
+        lambda s: s.update(old_episode_gradient_or_rng_state_imported=True),
+        lambda s: s.update(groups=dict(reversed(list(s["groups"].items())))),
+        lambda s: s["groups"].pop("two"),
+        lambda s: s["groups"]["two"].update(selected=True),
+        lambda s: s["groups"]["two"].update(native_lane_release_verified=True),
+        lambda s: s["groups"]["two"]["episodes"][7].update(uncertain_requests=[]),
+        lambda s: s["groups"]["one"]["sampling"].update(draw=False),
+        lambda s: s["events"][0].update(extra=True),
+        lambda s: s["events"].pop(),
+        lambda s: s["events"][-2].update(group_uid="fresh"),
+        lambda s: s["events"][-1].update(disposition="excluded"),
+        lambda s: s["available"].update(reasoning=2),
+        lambda s: s["available"].update(manipulation=1),
+    ],
+)
+def test_continued_groups_require_intact_history_and_closed_events(change):
+    states, options = continuation_example()
+    change(states[-1])
+    with pytest.raises(ValueError):
+        sr.continued_groups(*states, preview=True, **options)
+
+
+@pytest.mark.parametrize("key", ["issued", "verified"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda rows: rows.clear(),
+        lambda rows: rows.pop(),
+        lambda rows: rows.append(rows[0]),
+        lambda rows: rows.__setitem__(1, rows[0]),
+        lambda rows: rows[0].update(group_uid="two"),
+        lambda rows: rows[0]["rollout_route"].update(slot="other"),
+        lambda rows: rows[0]["sampling"].update(rewritten=True),
+    ],
+)
+def test_continued_groups_match_both_independent_records(key, change):
+    states, options = continuation_example()
+    change(options[key])
+    with pytest.raises(ValueError):
+        sr.continued_groups(*states, preview=True, **options)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda g: g.update(suite=sr.REASON, family="reasoning"),
+        lambda g: g.update(selected=True),
+        lambda g: g.update(policy_snapshot_sha256="earlier"),
+        lambda g: g.update(routing_dispatch_ordinal=2),
+        lambda g: g.update(group_size=7),
+        lambda g: g["sampling"].update(old_episodes_reused=True),
+        lambda g: g["rollout_route"].update(slot="example"),
+        lambda g: g["rollout_route"].update(group_uid="two"),
+        lambda g: g["rollout_route"].update(serving_registry_reference="other"),
+    ],
+)
+def test_continued_groups_reject_ineligible_assignments_even_if_records_agree(change):
+    states, options = continuation_example()
+    for row in (
+        states[-1]["groups"]["fresh"],
+        options["issued"][0],
+        options["verified"][1],
+    ):
+        change(row)
+    with pytest.raises(ValueError):
+        sr.continued_groups(*states, preview=True, **options)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda g: g.update(native_lane_release_verified=False),
+        lambda g: g["episodes"].pop(),
+        lambda g: g["episodes"][0].update(episode_id="earlier"),
+        lambda g: g["episodes"][0].update(episode_id="one-0"),
+        lambda g: g["episodes"][0].update(episode_id="two-7"),
+        lambda g: g["episodes"][0].update(episode_id="fresh-1"),
+        lambda g: g["episodes"][0].update(episode_id="later-0"),
+        lambda g: g["episodes"][0].update(uncertain_requests=["pending"]),
+        lambda g: g["episodes"][0].update(native_close_completed=False),
+        lambda g: g["episodes"][0].update(native_reward=0),
+    ],
+)
+def test_continued_groups_reject_missing_or_reused_draws_even_if_verified(change):
+    states, options = continuation_example()
+    change(states[-1]["groups"]["fresh"])
+    change(options["verified"][1])
+    with pytest.raises(ValueError):
+        sr.continued_groups(*states, preview=True, **options)
+
+
+def test_continued_groups_recheck_settlement_and_earlier_roster():
+    states, options = continuation_example()
+    for bad in (dict(sibling_closures=[]), dict(prior_ids_sha256="other")):
+        with pytest.raises(ValueError):
+            sr.continued_groups(*states, preview=True, **dict(options, **bad))
+    with pytest.raises(ValueError):
+        sr.continued_groups(
+            *states[:2],
+            states[1],
+            preview=True,
+            **dict(options, issued=[], verified=[]),
+        )

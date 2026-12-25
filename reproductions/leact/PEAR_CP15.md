@@ -172,6 +172,14 @@ Authenticate the eight distinct `native_close_reference` digests in the group an
 
 Only the disputed draw has an uncertain request and a withheld release. All four ungraded draws stay outside the success-rate denominator. The other four grades contribute to the reported rate even though the entire group stays ineligible. The preview reads only the supplied records and issues no releases.
 
+### Checking new groups after settlement
+
+Use `tracking.pear_training_sr.continued_groups(before, settled, continued, issued=assignments, verified=results, preview=True, **options)` to compare three independently authenticated captures in order. Use the same rejection, prior roster, digest and optional sibling evidence as for `settlement`. The third capture must contain all completed groups before selection. See `continuation_example()` in the unit tests.
+
+Authenticate the new assignments and results separately. Supply one original inflight group in `issued` and one verified complete group in `verified` per new dispatch. Keep the same fields as in the captures. Records may arrive out of order. The check preserves earlier groups and events, excludes the disputed group’s slot from new assignments and requires eight distinct fresh draws per added LIBERO group. The sampler’s random state can advance.
+
+The default returns `None`. A preview reports the number of preserved groups, the number of new usable groups and the LIBERO rate for new groups alone. It provides no selection, release or readiness decision.
+
 ### Matched CP10–14 handoff
 
 1. Start with the verified CP7 predecessor. Pass the seven ordered CP8–14 records and their observations to `tracking.pear_matched_libero.matched_chain` with the expected lineage, model revision, recipe and checkpoint digests. Each observation needs the original journal and the bound commit, serving, ACK, policy, checkpoint and durable records. The five returned entries establish release lineage only.
