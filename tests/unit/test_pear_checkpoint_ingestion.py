@@ -294,3 +294,159 @@ def test_serial_evaluation_choice_and_attempt_fences():
     for status in ("running", "needs_reconciliation"):
         jobs[0]["state"] = status
         assert choose() is None
+
+
+def recovery_example():
+    cohort = dict(sha256=sha(b"new"))
+    marker = dict(update="update", cohort=cohort, optimizer_calls=0)
+    terminal = dict(
+        phase="collection_terminal_pending_verification",
+        attempt="attempt",
+        original_fault="original failure",
+        evidence="original observation",
+        physical_evidence="recovered observation",
+        physical_approval="approval",
+        event=dict(sha256=sha(b"event"), bytes=100),
+        completed=marker,
+        observed=200,
+        retry=False,
+        replayed_draws=0,
+        fault=None,
+    )
+    output = deepcopy(terminal)
+    output.pop("event")
+    output.update(
+        phase="collection_published",
+        verified_512=dict(
+            verified=True,
+            episodes=512,
+            groups=dict(intake.TARGETS),
+            optimizer_calls=0,
+            tokens=2048,
+            marker=deepcopy(marker),
+            cohort=deepcopy(cohort),
+            event=deepcopy(terminal["event"]),
+            observed=201,
+        ),
+    )
+    return terminal, output, dict(update="update", previous_cohort_sha256=sha(b"prior"))
+
+
+def seal_proof(output):
+    proof = output["verified_512"]
+    body = json.dumps(proof, sort_keys=True).encode()
+    proof["receipt"] = dict(bytes=len(body), sha256=sha(body))
+    return body
+
+
+@pytest.mark.parametrize("observed", [195, 200, 201])
+def test_recovered_publication_is_a_comparison_only(observed):
+    terminal, output, args = recovery_example()
+    output["verified_512"]["observed"] = observed
+    receipt = seal_proof(output)
+    saved = deepcopy((terminal, output))
+    assert intake.recovered_publication(None, None, None, **args) is None
+    with pytest.raises(ValueError):
+        intake.recovered_publication(terminal, output, receipt, preview=1, **args)
+    assert (
+        intake.recovered_publication(terminal, output, receipt, preview=True, **args)
+        == "evidence_consistent"
+    )
+    assert (terminal, output) == saved
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["attempt", "original_fault", "evidence", "physical_evidence", "physical_approval"],
+)
+def test_recovered_publication_binds_both_sources(key):
+    terminal, output, args = recovery_example()
+    receipt = seal_proof(output)
+    output[key] = "other"
+    with pytest.raises(ValueError):
+        intake.recovered_publication(terminal, output, receipt, preview=True, **args)
+    terminal[key] = output[key] = ""
+    with pytest.raises(ValueError):
+        intake.recovered_publication(terminal, output, receipt, preview=True, **args)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda t, o: t.update(phase="collection_active"),
+        lambda t, o: t.update(phase="collection_finalizing"),
+        lambda t, o: t.update(fault=True),
+        lambda t, o: t.update(retry=True),
+        lambda t, o: o.update(retry=True),
+        lambda t, o: t.update(replayed_draws=1),
+        lambda t, o: o.update(replayed_draws=False),
+        lambda t, o: t.update(observed=199),
+        lambda t, o: t.pop("event"),
+        lambda t, o: t["event"].update(bytes=101),
+        lambda t, o: t["completed"].update(update="unexpected"),
+        lambda t, o: t["completed"].update(optimizer_calls=False),
+        lambda t, o: o["verified_512"].pop("event"),
+        lambda t, o: o["verified_512"]["event"].update(sha256=sha(b"other")),
+        lambda t, o: o["verified_512"].pop("observed"),
+        lambda t, o: o["verified_512"].update(observed=194.99),
+        lambda t, o: o["verified_512"].update(observed=True),
+        lambda t, o: o["verified_512"].update(observed=float("inf")),
+    ],
+)
+def test_recovered_publication_rejects_crossed_evidence_despite_valid_receipt(change):
+    terminal, output, args = recovery_example()
+    change(terminal, output)
+    receipt = seal_proof(output)
+    assert intake.published(output, receipt, **args) == output["verified_512"]
+    with pytest.raises(ValueError):
+        intake.recovered_publication(terminal, output, receipt, preview=True, **args)
+
+
+def test_recovered_publication_needs_the_same_marker_even_if_all_counts_match():
+    terminal, output, args = recovery_example()
+    proof = output["verified_512"]
+    for marker in (proof["marker"], output["completed"]):
+        marker["completion"] = "other"
+    receipt = seal_proof(output)
+    assert intake.published(output, receipt, **args) == proof
+    with pytest.raises(ValueError):
+        intake.recovered_publication(terminal, output, receipt, preview=True, **args)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p.update(verified=False),
+        lambda p: p.update(episodes=504),
+        lambda p: p.update(optimizer_calls=1),
+        lambda p: p.update(tokens=511),
+        lambda p: p["groups"].update(procedural_reasoning=7),
+    ],
+)
+def test_recovered_publication_preserves_existing_proof_checks(change):
+    terminal, output, args = recovery_example()
+    change(output["verified_512"])
+    receipt = seal_proof(output)
+    with pytest.raises(ValueError):
+        intake.recovered_publication(terminal, output, receipt, preview=True, **args)
+
+
+def test_recovered_publication_needs_original_bytes_and_a_fresh_cohort():
+    terminal, output, args = recovery_example()
+    receipt = seal_proof(output)
+    with pytest.raises(ValueError):
+        intake.recovered_publication(
+            terminal, output, receipt + b" ", preview=True, **args
+        )
+    args["previous_cohort_sha256"] = terminal["completed"]["cohort"]["sha256"]
+    with pytest.raises(ValueError):
+        intake.recovered_publication(terminal, output, receipt, preview=True, **args)
+
+
+def test_recovered_publication_preserves_receipt_field_types():
+    terminal, output, args = recovery_example()
+    output["verified_512"]["marker"]["optimizer_calls"] = False
+    receipt = seal_proof(output)
+    output["verified_512"]["marker"]["optimizer_calls"] = 0
+    with pytest.raises(ValueError):
+        intake.recovered_publication(terminal, output, receipt, preview=True, **args)

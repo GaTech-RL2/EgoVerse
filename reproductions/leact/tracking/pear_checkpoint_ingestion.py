@@ -9,7 +9,7 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 
-from .pear_collection_metrics import TARGETS, need
+from .pear_collection_metrics import TARGETS, need, number
 from .pear_fixed_evaluation import split_roster
 
 
@@ -190,6 +190,84 @@ def published(output, receipt, *, update, previous_cohort_sha256):
         "incomplete or reused cohort",
     )
     return proof
+
+
+def recovered_publication(
+    terminal,
+    output,
+    receipt,
+    *,
+    update,
+    previous_cohort_sha256,
+    preview=False,
+):
+    """Compare an authenticated terminal observation with a separate publication.
+
+    Supply opaque identities from the same failed attempt and its recovery.
+    This comparison never promotes the observation or changes either record.
+    """
+    need(type(preview) is bool, "literal preview flag")
+    if not preview:
+        return None
+
+    proof = published(
+        output, receipt, update=update, previous_cohort_sha256=previous_cohort_sha256
+    )
+    identities = (
+        "attempt",
+        "original_fault",
+        "evidence",
+        "physical_evidence",
+        "physical_approval",
+    )
+    need(
+        terminal.get("phase") == "collection_terminal_pending_verification"
+        and all(
+            type(terminal.get(k)) is str
+            and terminal[k].strip()
+            and terminal[k] == output.get(k)
+            for k in identities
+        )
+        and all(
+            row.get("retry") is False
+            and type(row.get("replayed_draws")) is int
+            and row["replayed_draws"] == 0
+            and (row.get("fault") is None or row["fault"] is False)
+            for row in (terminal, output)
+        ),
+        "different attempt, failure or recovery",
+    )
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+
+    recorded = {k: v for k, v in proof.items() if k != "receipt"}
+    need(
+        canonical(recorded) == canonical(json.loads(receipt)),
+        "receipt field types differ",
+    )
+    event = terminal.get("event")
+    marker = proof["marker"]
+    need(
+        isinstance(event, dict)
+        and event
+        and canonical(event) == canonical(proof.get("event"))
+        and canonical(terminal.get("completed"))
+        == canonical(output["completed"])
+        == canonical(marker)
+        and type(marker.get("optimizer_calls")) is int
+        and marker["optimizer_calls"] == 0,
+        "different terminal event or completion marker",
+    )
+    observed = terminal.get("observed")
+    verified = proof.get("observed")
+    need(
+        all(number(t) and t >= 0 for t in (observed, output.get("observed"), verified))
+        and output["observed"] == observed
+        and verified >= observed - 5,
+        "different observation or premature verification",
+    )
+    return "evidence_consistent"
 
 
 def slim(r):

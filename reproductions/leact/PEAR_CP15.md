@@ -126,6 +126,14 @@ Open `snapshot.html#cp7-heldout` for the separate held-out report. Its tables co
 * `release` checks the commit, serving record, ACK, policy, checkpoint and durable observation against the journal and previous checkpoint. Its return value retains private references for chaining. Keep it outside the report.
 * `next_case` selects one unissued DeepSWE case from a supplied checkpoint queue, model availability, ordered task roster, attempt ledger and holds. It blocks on running or unresolved work. It does not dispatch or modify the queue.
 
+### Comparing a recovered observation with a publication
+
+Call `tracking.pear_checkpoint_ingestion.recovered_publication(terminal, output, receipt, preview=True, **bindings)` with the same `update` and `previous_cohort_sha256` bindings as `published`. Authenticate both records independently. Supply the original receipt bytes. See `recovery_example()` in the checkpoint ingestion tests for the normalized fields.
+
+Use a terminal observation awaiting verification and a separately verified publication. Give each the same five opaque identities for the attempt, original failure, original evidence, recovered evidence and recovery approval. Both records must retain the observation time and completed marker with zero replay and no retry. The receipt must name the same journal event and completion marker. Its verification time may precede the observation by at most five seconds.
+
+The default returns `None`. The preview returns only `"evidence_consistent"` on a match. It grants no authority and cannot turn an observation or a marker into a publication.
+
 ### Comparing selected groups with a cohort
 
 A matching count can hide a substituted group. Pass an independently authenticated cohort and the same inputs used by `collection` to `tracking.pear_collection_metrics.cohort_membership(cohort=cohort, preview=True, **inputs)`. The comparison requires every collection group to be complete and the cohort to list each selected group exactly once under the same policy. Group order may differ.
