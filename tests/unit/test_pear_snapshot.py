@@ -703,3 +703,102 @@ def test_membership_rejects_changes(change):
     change(packet["cohort"], packet["state"]["groups"])
     with pytest.raises(ValueError):
         metrics.cohort_membership(**packet, preview=True)
+
+
+def status_pair(phase=5):
+    packet = ledger(phase)
+    status = {
+        "journal": "journal",
+        "key": "request",
+        "target": 15,
+        "latest_verified_release": 14,
+        "phase": progress.PHASES[phase],
+        "batches": 16 if phase else 0,
+        "backwards": 512 if phase else 0,
+        "adam": int(phase >= 5),
+    }
+    return dict(
+        before=status, after=deepcopy(status), ledger=packet, expected_journal="journal"
+    )
+
+
+@pytest.mark.parametrize("phase", range(8))
+def test_compare_status_returns_only_the_existing_projection(phase):
+    packet = status_pair(phase)
+    original = deepcopy(packet)
+    assert progress.compare_status(**packet) is None
+    result = progress.compare_status(**packet, preview=True)
+    assert result == progress.project(**packet["ledger"])
+    assert "key" not in result and "journal" not in result
+    assert packet == original
+
+
+def test_compare_status_is_disabled_until_requested():
+    assert (
+        progress.compare_status(None, None, ledger=None, expected_journal=None) is None
+    )
+    with pytest.raises(ValueError, match="literal preview"):
+        progress.compare_status(**status_pair(), preview=1)
+
+
+@pytest.mark.parametrize("which", [("before",), ("after",), ("before", "after")])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("journal", "different"),
+        ("key", "other"),
+        ("target", 16),
+        ("latest_verified_release", 13),
+        ("phase", "checkpoint"),
+        ("batches", 15),
+        ("backwards", 480),
+        ("adam", 0),
+        ("target", 15.0),
+        ("latest_verified_release", 14.0),
+        ("batches", 16.0),
+        ("backwards", 512.0),
+        ("adam", True),
+        ("extra", False),
+    ],
+)
+def test_compare_status_rejects_drift_and_joint_errors(which, field, value):
+    packet = status_pair()
+    for name in which:
+        packet[name][field] = value
+    with pytest.raises(ValueError, match="status differs"):
+        progress.compare_status(**packet, preview=True)
+
+
+@pytest.mark.parametrize("journal", [None, True, "", " ", "other"])
+def test_compare_status_needs_an_independent_journal(journal):
+    packet = status_pair()
+    packet["expected_journal"] = journal
+    with pytest.raises(ValueError, match="journal"):
+        progress.compare_status(**packet, preview=True)
+
+
+def test_compare_status_checks_partial_progress_and_the_previous_acknowledgments():
+    packet = status_pair(1)
+    current = packet["ledger"]["row"]
+    update = current["successor_update"]
+    update.update(batch_acks=2, ack_sha256s=update["ack_sha256s"][:2])
+    for name in ("before", "after"):
+        packet[name].update(batches=2, backwards=64)
+    assert progress.compare_status(**packet, preview=True)["backwards"] == 64
+    previous = deepcopy(current)
+    previous["successor_update"]["ack_sha256s"].reverse()
+    packet["ledger"]["previous"] = previous
+    with pytest.raises(ValueError, match="regressed or replaced"):
+        progress.compare_status(**packet, preview=True)
+
+
+def test_compare_status_requires_literal_phase_names():
+    class Label(str):
+        pass
+
+    packet = status_pair()
+    label = Label(packet["before"]["phase"])
+    packet["before"]["phase"] = packet["after"]["phase"] = label
+    packet["ledger"]["row"]["successor_update"]["phase"] = label
+    with pytest.raises(ValueError, match="phase"):
+        progress.compare_status(**packet, preview=True)

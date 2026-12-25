@@ -95,6 +95,14 @@ The report checks the supplied metadata against its expected bindings. Keep thos
 
 Each durable batch ACK credits 32 backwards. The report keeps the optimizer return, checkpoint, serving ACK and durable advance separate. Sampled rewards count closed native draws. Usable groups require both binary outcomes, with a final selection of 56 LIBERO and eight reasoning groups. Fixed evaluation has its own table and never contributes training credit. Its mean over 30 tasks requires all 297 grades. Ungraded resets remain visible.
 
+### Comparing two saved status reports
+
+Use `pear_update_progress.compare_status(before, after, ledger=packet, expected_journal=journal_id, preview=True)` to compare two error-free observations taken immediately before and after the ledger read. Authenticate each observation and supply the expected journal ID independently. The comparison cannot authenticate the ID or determine when the reports were captured.
+
+Pass the same ledger inputs used by `project`. Each normalized status dictionary must contain exactly three strings (`journal`, attempt `key` and `phase`) and five integers (`target`, `latest_verified_release`, `batches`, `backwards` and `adam`). The last verified release must immediately precede the target. See `status_pair` in the snapshot tests for an example.
+
+The default returns `None`. A preview checks both observations against the validated ledger, so identical reports with incorrect counts also fail. The result is the ordinary aggregate projection. Agreement at the two endpoints cannot establish continuous stability or live execution.
+
 ### Checkpoint trends and held-out groups
 
 Open `snapshot.html#cp7-trends` for the training and evaluation series. The raw training rate uses every graded LIBERO draw. The equal-task line appears only after all 30 canonical tasks have grades. The CSV includes usable groups per million generated tokens when every closed LIBERO draw has a known cost. Usable groups per hour uses the interval after the first recorded observation and requires observation times for all groups.

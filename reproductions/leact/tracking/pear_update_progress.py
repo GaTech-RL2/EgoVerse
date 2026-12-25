@@ -229,3 +229,45 @@ def project(row, *, parent, bindings, owner, step, now, previous=None):
         serving_ack="serving_ack_sha256" in x,
         advanced=row["advance"] is not None,
     )
+
+
+def compare_status(before, after, *, ledger, expected_journal, preview=False):
+    """Compare two saved status summaries against an independent ledger projection.
+
+    The caller authenticates both observations and the journal ID separately.
+    No file is opened and the result contains only the usual aggregate fields.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    need(
+        type(expected_journal) is str and expected_journal.strip(),
+        "missing independent journal ID",
+    )
+    report = project(**ledger)
+    key = ledger["owner"]["key"]
+    need(
+        type(key) is str and key.strip() and type(report["phase"]) is str,
+        "invalid attempt key or phase",
+    )
+    expected = {
+        "journal": expected_journal,
+        "key": key,
+        "target": report["step"],
+        "latest_verified_release": report["step"] - 1,
+        "phase": report["phase"],
+        "batches": report["batches"],
+        "backwards": report["backwards"],
+        "adam": report["adam"],
+    }
+    for observation in (before, after):
+        need(
+            type(observation) is dict
+            and observation.keys() == expected.keys()
+            and all(
+                type(observation[name]) is type(value) and observation[name] == value
+                for name, value in expected.items()
+            ),
+            "status differs from the expected journal or ledger progress",
+        )
+    return report
