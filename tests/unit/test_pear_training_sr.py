@@ -486,3 +486,125 @@ def test_settlement_checks_independent_inputs(change):
     change(before, options)
     with pytest.raises(ValueError):
         sr.settlement(before, after, preview=True, **options)
+
+
+def sibling_example():
+    """Three separately attested losses beside one disputed draw."""
+    before, after, options = settlement_example()
+    rows = after["groups"]["two"]["episodes"]
+    closures = []
+    for draw in rows:
+        digest = sha256(draw["episode_id"].encode()).hexdigest()
+        draw["native_close_reference"] = dict(sha256=digest)
+        if draw["sample_index"] in (1, 3, 5):
+            draw.update(status="infrastructure_error", native_reward=None)
+            closures.append(
+                dict(
+                    close_sha256=digest,
+                    sample_index=draw["sample_index"],
+                    episode_id=draw["episode_id"],
+                    group_uid="two",
+                    config_id=draw["config_id"],
+                    policy_snapshot_sha256="policy",
+                    rejected_episode_id="two-7",
+                    native_close_completed=True,
+                    native_slot_released=True,
+                    native_final_grade=None,
+                    unresolved_sessions=[],
+                    uncertain_requests=[],
+                )
+            )
+    rows[0]["native_reward"] = 1
+    options["sibling_closures"] = closures
+    return before, after, options
+
+
+def test_sibling_losses_require_explicit_proof_and_keep_group_ineligible():
+    before, after, options = sibling_example()
+    closures = options.pop("sibling_closures")
+    with pytest.raises(ValueError):
+        sr.settlement(before, after, preview=True, **options)
+    options["sibling_closures"] = closures[::-1]
+    saved = deepcopy((before, after, options))
+    assert sr.settlement(before, after, **options) is None
+    result = sr.settlement(before, after, preview=True, **options)
+    assert result["libero"] == dict(
+        groups=2, successes=2, graded=12, failures=10, ungraded=4, pct=16.667
+    )
+    assert result["usable_groups"] == dict(reasoning=1, manipulation=1)
+    assert result["quarantined_groups"] == 1
+    assert (before, after, options) == saved
+
+
+@pytest.mark.parametrize(
+    ("key", "conflict"),
+    [
+        ("close_sha256", "f" * 64),
+        ("sample_index", True),
+        ("episode_id", "two-7"),
+        ("group_uid", "other"),
+        ("config_id", "wrong"),
+        ("policy_snapshot_sha256", "earlier"),
+        ("rejected_episode_id", "two-0"),
+        ("native_close_completed", 1),
+        ("native_slot_released", False),
+        ("native_final_grade", 0),
+        ("unresolved_sessions", ["open"]),
+        ("uncertain_requests", ["another"]),
+    ],
+)
+def test_sibling_proof_rejects_missing_or_conflicting_fields(key, conflict):
+    before, after, options = sibling_example()
+    proof = options["sibling_closures"][0]
+    proof.pop(key)
+    with pytest.raises(ValueError):
+        sr.settlement(before, after, preview=True, **options)
+    proof[key] = conflict
+    with pytest.raises(ValueError):
+        sr.settlement(before, after, preview=True, **options)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda proofs, rows: proofs.pop(),
+        lambda proofs, rows: proofs.append(proofs[0]),
+        lambda proofs, rows: proofs.__setitem__(1, proofs[0]),
+        lambda proofs, rows: proofs[0].update(close_sha256=proofs[1]["close_sha256"]),
+        lambda proofs, rows: rows[1].pop("native_close_reference"),
+        lambda proofs, rows: rows[7].update(
+            native_close_reference=rows[1]["native_close_reference"]
+        ),
+        lambda proofs, rows: rows[1].update(native_close_completed=False),
+        lambda proofs, rows: rows[1].update(native_reward=0),
+        lambda proofs, rows: rows[1].update(uncertain_requests=["second"]),
+        lambda proofs, rows: rows[1].update(status="native_complete", native_reward=1),
+        lambda proofs, rows: rows[2].update(
+            status="infrastructure_error", native_reward=None
+        ),
+        lambda proofs, rows: rows[7].update(uncertain_requests=[]),
+        lambda proofs, rows: rows[7].update(status="native_complete", native_reward=1),
+    ],
+)
+def test_sibling_proof_cannot_replace_or_reuse_a_draw(change):
+    before, after, options = sibling_example()
+    change(options["sibling_closures"], after["groups"]["two"]["episodes"])
+    with pytest.raises(ValueError):
+        sr.settlement(before, after, preview=True, **options)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda g: g.update(selected=True),
+        lambda g: g.update(native_lane_release_verified=True),
+        lambda g: g["filter"].update(infrastructure_ok=True),
+        lambda g: g["filter"].update(usable=True),
+        lambda g: g["filter"].update(native_outcomes=[1, 0, 0, 0]),
+    ],
+)
+def test_sibling_proof_never_admits_the_group(change):
+    before, after, options = sibling_example()
+    change(after["groups"]["two"])
+    with pytest.raises(ValueError):
+        sr.settlement(before, after, preview=True, **options)

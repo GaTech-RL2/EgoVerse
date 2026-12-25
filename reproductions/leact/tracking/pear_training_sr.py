@@ -6,6 +6,7 @@ comparison of training populations, with no fixed-reset inference.
 
 import argparse
 import json
+import re
 from hashlib import sha256
 from pathlib import Path
 
@@ -331,7 +332,63 @@ if __name__ == "__main__":
     main()
 
 
-def _settled_group(group, policy, ids, rejection):
+def _check_sibling_closures(group, rejection, closures):
+    """Match three independently verified sibling losses to distinct native closes."""
+    need(
+        group["suite"] == LIB
+        and isinstance(closures, (list, tuple))
+        and len(closures) == 3,
+        "expected three sibling closures for the disputed LIBERO group",
+    )
+    seen = set()
+    siblings = {}
+    for draw in group["episodes"]:
+        ref = draw.get("native_close_reference")
+        digest = ref.get("sha256") if isinstance(ref, dict) else None
+        need(
+            type(digest) is str
+            and re.fullmatch("[0-9a-f]{64}", digest)
+            and digest not in seen,
+            "missing or reused native close",
+        )
+        seen.add(digest)
+        if (
+            draw["status"] == "infrastructure_error"
+            and draw["sample_index"] != rejection["sample_index"]
+        ):
+            siblings[digest] = draw
+
+    for proof in closures:
+        need(
+            isinstance(proof, dict)
+            and type(proof.get("close_sha256")) is str
+            and proof["close_sha256"] in siblings,
+            "unmatched or repeated sibling closure",
+        )
+        draw = siblings.pop(proof["close_sha256"])
+        need(
+            type(proof.get("sample_index")) is int
+            and all(
+                key in proof and proof[key] == draw[key]
+                for key in (
+                    "sample_index",
+                    "episode_id",
+                    "group_uid",
+                    "config_id",
+                    "policy_snapshot_sha256",
+                )
+            )
+            and proof.get("rejected_episode_id") == rejection["episode_id"]
+            and proof.get("native_close_completed") is True
+            and proof.get("native_slot_released") is True
+            and proof.get("native_final_grade", False) is None
+            and proof.get("unresolved_sessions") == []
+            and proof.get("uncertain_requests") == [],
+            "conflicting sibling closure",
+        )
+
+
+def _settled_group(group, policy, ids, rejection, sibling_closures=None):
     """Check one complete group, including the one withheld native release."""
     rows = group["episodes"]
     result = _native(group, policy, ids)
@@ -362,11 +419,15 @@ def _settled_group(group, policy, ids, rejection):
             "changed filter outcomes",
         )
     if held:
+        if sibling_closures is not None:
+            _check_sibling_closures(group, rejection, sibling_closures)
         need(
-            result["graded"] == 7
+            result["graded"] == (7 if sibling_closures is None else 4)
             and verdict["native_outcomes"] is None
             and verdict["disposition"] == rejection["filter_disposition"],
-            "expected one excluded draw",
+            "expected one excluded draw"
+            if sibling_closures is None
+            else "unexpected grades or disposition in the disputed group",
         )
     for draw in rows:
         rejected = held and draw["sample_index"] == rejection["sample_index"]
@@ -385,12 +446,20 @@ def _settled_group(group, policy, ids, rejection):
 
 
 def settlement(
-    before, after, *, rejection, prior_episode_ids, prior_ids_sha256, preview=False
+    before,
+    after,
+    *,
+    rejection,
+    prior_episode_ids,
+    prior_ids_sha256,
+    preview=False,
+    sibling_closures=None,
 ):
     """Compare authenticated snapshots across a drain with one rejected draw.
 
-    Require the independent rejection record and prior ID digest. Return only
-    aggregate counts for the entire settled population, before selection.
+    Require the independent rejection record and prior ID digest. Supply
+    sibling_closures only for three additional verified losses in that group.
+    Return only aggregate counts before selection.
     """
     need(type(preview) is bool, "literal preview flag")
     if not preview:
@@ -480,7 +549,7 @@ def settlement(
             finishes.append(
                 dict(event="finish", group_uid=uid, disposition=disposition)
             )
-        stats = _settled_group(group, policy, ids, rejection)
+        stats = _settled_group(group, policy, ids, rejection, sibling_closures)
         suites[suite].append(stats)
         if stats["usable"]:
             available[family] = available.get(family, 0) + 1

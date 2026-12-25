@@ -164,6 +164,14 @@ Use `tracking.pear_training_sr.settlement(before, after, rejection=record, prior
 
 The comparison preserves all earlier events and completed groups. It checks that no group was replaced or selected and that the rejected draw closed without a grade or release. Its entire group stays ineligible. The suite rates count all graded draws across the resulting snapshot, including the other draws in that group. Ungraded draws are reported separately. The default returns `None`. A preview gives no authority to release a slot or resume collection.
 
+### When a disputed draw also interrupts three siblings
+
+Without extra evidence, the preview requires seven grades in the disputed group. For a LIBERO group with four grades, one disputed draw and three other draws that closed without grades, pass `sibling_closures=records` to `settlement` with `preview=True`. See `sibling_example()` in `tests/unit/test_pear_training_sr.py`.
+
+Authenticate the eight distinct `native_close_reference` digests in the group and supply one independently verified record for each interrupted sibling. Each record binds the close digest (`close_sha256`), `episode_id`, `sample_index`, `group_uid`, `config_id` and `policy_snapshot_sha256` to the draw. Set `rejected_episode_id` to the disputed draw that interrupted it. Require explicit evidence of completed close and slot release, no final grade, no unresolved sessions and no uncertain requests for the sibling.
+
+Only the disputed draw has an uncertain request and a withheld release. All four ungraded draws stay outside the success-rate denominator. The other four grades contribute to the reported rate even though the entire group stays ineligible. The preview reads only the supplied records and issues no releases.
+
 ### Matched CP10–14 handoff
 
 1. Start with the verified CP7 predecessor. Pass the seven ordered CP8–14 records and their observations to `tracking.pear_matched_libero.matched_chain` with the expected lineage, model revision, recipe and checkpoint digests. Each observation needs the original journal and the bound commit, serving, ACK, policy, checkpoint and durable records. The five returned entries establish release lineage only.
