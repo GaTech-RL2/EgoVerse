@@ -488,3 +488,128 @@ def compare_host_margins(
         "initial_margin_bytes": before,
         "proposed_margin_bytes": after,
     }
+
+
+def _projection_phase(records):
+    labels = ("publication", "journal", "profile", "request", "replies", "plan")
+    need(
+        isinstance(records, dict) and set(records) == set(labels),
+        "expected six receipt fields",
+    )
+    for key in labels:
+        if key == "replies":
+            need(
+                type(records[key]) is int and records[key] in (0, 1),
+                "ambiguous reply count",
+            )
+        else:
+            need(type(records[key]) is bool, "expected a receipt flag")
+    gap = None
+    for key in labels:
+        if records[key]:
+            need(gap is None, "out-of-order receipts")
+        elif gap is None:
+            gap = key
+    return gap
+
+
+def audit_packing_projection(
+    records,
+    *,
+    expected=None,
+    sample=None,
+    plan=None,
+    budgets=None,
+    sampled_free=None,
+    reserve=None,
+    preview=False,
+):
+    """Compare an inert plan with independent selection, loss and packing evidence.
+
+    A partial prefix reports the first missing record without touching the plan.
+    All memory values are bytes. This check has no scheduling effects.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    gap = _projection_phase(records)
+    if gap is not None:
+        return dict(planning_only=True, missing=gap)
+
+    need(
+        all(isinstance(row, dict) for row in (expected, sample, plan)),
+        "missing projection evidence",
+    )
+    for key in ("context", "update", "cohort", "selection"):
+        value = expected.get(key)
+        need(
+            type(value) is str and value.strip() and plan.get(key) == value,
+            "different selection binding",
+        )
+    previous = expected.get("prior_cohort")
+    need(
+        type(previous) is str
+        and previous.strip()
+        and previous != expected["cohort"] == sample.get("cohort"),
+        "stale or mismatched cohort",
+    )
+    for key in ("objective", "loss"):
+        value = expected.get(key)
+        need(
+            type(value) is bytes
+            and value
+            and type(plan.get(key)) is bytes
+            and plan[key] == value,
+            "different objective or loss",
+        )
+
+    def integers(values, count):
+        need(
+            isinstance(values, (tuple, list))
+            and len(values) == count
+            and all(type(v) is int for v in values),
+            "invalid integer vector",
+        )
+        return tuple(values)
+
+    lengths = integers(sample.get("lengths"), 512)
+    order = integers(expected.get("order"), 512)
+    need(
+        integers(plan.get("lengths"), 512) == lengths
+        and sorted(order) == list(range(512))
+        and integers(plan.get("order"), 512) == order,
+        "changed histories or ranks",
+    )
+    tokens = expected.get("tokens")
+    need(
+        type(tokens) is int
+        and 512 <= tokens <= sum(lengths)
+        and all(
+            type(row.get("tokens")) is int and row["tokens"] == tokens
+            for row in (sample, plan)
+        ),
+        "generated token mismatch",
+    )
+
+    limits = integers(budgets, 4)
+    free = integers(sampled_free, 4)
+    planned = integers(plan.get("planned_bytes"), 64)
+    required = integers(plan.get("required_bytes"), 64)
+    need(type(reserve) is int and reserve > 0, "positive reserve required")
+    for i, charge in enumerate(planned):
+        ranks = order[8 * i : 8 * i + 8]
+        need(
+            charge == node_peak([lengths[j] for j in ranks])
+            and charge <= limits[i % 4],
+            "wrong or excessive host charge",
+        )
+        need(
+            charge + reserve <= required[i] < free[i % 4],
+            "insufficient reserve or sampled headroom",
+        )
+    return dict(
+        planning_only=True,
+        missing=None,
+        generated_tokens=tokens,
+        planned_bytes=list(planned),
+    )

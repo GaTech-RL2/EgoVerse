@@ -622,3 +622,140 @@ def test_host_margins_require_valid_inputs_and_a_complete_repair(key, bad):
     packet[key] = bad
     with pytest.raises(ValueError):
         p.compare_host_margins(**packet, preview=True)
+
+
+def projection_example():
+    lengths = [1 + i for i in range(512)]
+    order = list(reversed(range(512)))
+    charges = [
+        p.node_peak([lengths[i] for i in order[j : j + 8]]) for j in range(0, 512, 8)
+    ]
+    budgets = [max(charges[i::4]) for i in range(4)]
+    required = [n + 7 for n in charges]
+    common = dict(
+        context="example",
+        update="next",
+        cohort="fresh",
+        selection="draws",
+        tokens=1024,
+        objective=b"objective",
+        loss=b"loss",
+    )
+    return dict(
+        records=dict(
+            publication=True,
+            journal=True,
+            profile=True,
+            request=True,
+            replies=1,
+            plan=True,
+        ),
+        expected=dict(common, prior_cohort="prior", order=order),
+        sample=dict(cohort="fresh", tokens=1024, lengths=lengths),
+        plan=dict(
+            common,
+            lengths=lengths.copy(),
+            order=order.copy(),
+            planned_bytes=charges,
+            required_bytes=required,
+        ),
+        reserve=7,
+        budgets=budgets,
+        sampled_free=[n + 8 for n in budgets],
+    )
+
+
+def test_packing_projection_all_receipt_patterns():
+    packet = projection_example()
+    keys = list(packet["records"])
+    for mask in range(64):
+        flags = {key: bool(mask & (1 << i)) for i, key in enumerate(keys)}
+        flags["replies"] = int(flags["replies"])
+        if mask == 63:
+            report = p.audit_packing_projection(**packet, preview=True)
+            assert report["missing"] is None
+        elif mask & (mask + 1):
+            with pytest.raises(ValueError, match="order"):
+                p.audit_packing_projection(flags, preview=True)
+        else:
+            # No sample, plan, or budget is available yet.
+            assert p.audit_packing_projection(flags, preview=True) == dict(
+                planning_only=True, missing=keys[mask.bit_count()]
+            )
+
+
+def test_packing_projection_requires_opt_in_and_preserves_inputs():
+    packet = projection_example()
+    assert p.audit_packing_projection(None) is None
+    with pytest.raises(ValueError, match="preview"):
+        p.audit_packing_projection(None, preview=1)
+    result = p.audit_packing_projection(**packet, preview=True)
+    assert result == dict(
+        planning_only=True,
+        missing=None,
+        generated_tokens=1024,
+        planned_bytes=packet["plan"]["planned_bytes"],
+    )
+    result["planned_bytes"].clear()
+    assert packet == projection_example()
+
+
+def test_packing_projection_checks_the_corresponding_host_and_extra_reserve():
+    packet = projection_example()
+    required = packet["plan"]["required_bytes"]
+    assert required[0] > min(packet["sampled_free"])
+    required[62] += 1
+    assert p.audit_packing_projection(**packet, preview=True)["missing"] is None
+    packet["sampled_free"][2] = required[2]
+    with pytest.raises(ValueError, match="headroom"):
+        p.audit_packing_projection(**packet, preview=True)
+
+
+def test_packing_projection_accepts_a_different_bound_token_total():
+    packet = projection_example()
+    for key in ("sample", "plan", "expected"):
+        packet[key]["tokens"] = 900
+    result = p.audit_packing_projection(**packet, preview=True)
+    assert result["generated_tokens"] == 900
+    assert result["planned_bytes"] == projection_example()["plan"]["planned_bytes"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda t: t["records"].update(replies=2),
+        lambda t: t["records"].update(replies=True),
+        lambda t: t["records"].update(request=1),
+        lambda t: t["records"].pop("plan"),
+        lambda t: t.update(plan=None),
+        lambda t: t["sample"].update(cohort="other"),
+        lambda t: t["expected"].update(prior_cohort="fresh"),
+        lambda t: t["plan"].update(context="other"),
+        lambda t: t["plan"].update(update="other"),
+        lambda t: t["plan"].update(selection="other"),
+        lambda t: t["plan"].update(cohort="other"),
+        lambda t: t["plan"].update(objective=b"different"),
+        lambda t: t["plan"].update(loss=b"different"),
+        lambda t: t["expected"].pop("loss"),
+        lambda t: t["plan"].update(tokens=1024.0),
+        lambda t: t["sample"].update(tokens=900),
+        lambda t: t["plan"]["lengths"].reverse(),
+        lambda t: t["sample"]["lengths"].pop(),
+        lambda t: t["sample"]["lengths"].__setitem__(0, True),
+        lambda t: t["plan"]["order"].reverse(),
+        lambda t: t["plan"]["order"].__setitem__(-1, False),
+        lambda t: t["plan"]["planned_bytes"].pop(),
+        lambda t: t["plan"]["planned_bytes"].__setitem__(47, 1),
+        lambda t: t["plan"]["required_bytes"].__setitem__(63, 1),
+        lambda t: t["plan"]["required_bytes"].pop(),
+        lambda t: t["budgets"].reverse(),
+        lambda t: t["sampled_free"].pop(),
+        lambda t: t.update(reserve=8),
+        lambda t: t.update(reserve=0),
+    ],
+)
+def test_packing_projection_rejects_drift(change):
+    packet = projection_example()
+    change(packet)
+    with pytest.raises(ValueError):
+        p.audit_packing_projection(**packet, preview=True)

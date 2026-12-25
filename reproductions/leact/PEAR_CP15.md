@@ -36,6 +36,14 @@ The comparison first recomputes the budget repair. An order that already fits st
 
 The default result is `None`. A preview returns the repaired and proposed orders, 64 planned charges and their requirements including the reserve. The four margins for each order use the samples minus peak requirements. An unavailable repair, insufficient sampled headroom or a decrease in the minimum sampled margin raises `ValueError`. See `margin_example()` in `test_pear_gspo_sequence.py`. The target is a stopping rule. These estimates cannot establish current physical capacity.
 
+### Checking a supplied packing projection
+
+Call `audit_packing_projection` in the same module with `preview=True`. The default is disabled. See `projection_example()` in `tests/unit/test_pear_gspo_sequence.py` for a synthetic example. Supply Boolean flags for publication, journal, profile and request, then a reply count of zero or one and a Boolean plan flag. The preview reports the first missing record without reading the plan. Duplicate replies and records after a gap raise `ValueError`.
+
+For a complete sequence, independently verify the expected context, update, prior and new cohort IDs, selection, generated token count and rank order. Supply canonical bytes for the expected projected objective and original loss. The audit compares those bytes with the plan and checks the sample’s cohort, token count and 512 complete lengths. It never parses or runs source.
+
+In batch and host order, supply all 64 planned charges and requirements in bytes. Each charge must match `node_peak` for its eight ranks and fit that host’s budget. A requirement must include at least the supplied positive reserve and stay strictly below the corresponding free-memory sample. The caller authenticates the records and derives the expected values independently. A match cannot establish live capacity or authorize execution.
+
 ## Rollout experiments
 
 `cluster.efe_pear_rollout_replay.replay` takes ordered LIBERO group dictionaries with a group UID, dispatch ordinal, logical route slot, eight indexed draw durations in seconds and a Boolean usability verdict. Use `primary`, `peer1`, `peer2`, and `peer3` as logical slots. Pass the frozen prefix using `prior_groups`, `prior_usable`, and `first_ordinal`. The replay waits for all eight releases before consulting the verdict. It limits outstanding groups to 16, draws per host to 16 and draws per replica to four. Elapsed seconds are a model of the supplied trace.
