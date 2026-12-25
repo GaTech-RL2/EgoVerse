@@ -136,6 +136,12 @@ Compare LIBERO and reasoning separately. Compare all graded training draws with 
 
 The event prefix and unrelated groups must stay intact. The eight new native draws must be distinct from one another, the baseline and earlier policies. The result contains counts and a success rate for this group only. It cannot establish cohort readiness or a policy-wide rate. Use the single-capture report for other outcomes.
 
+### Finishing outstanding groups without replacement
+
+Use `tracking.pear_training_sr.settlement(before, after, rejection=record, prior_episode_ids=ids, prior_ids_sha256=digest, preview=True)` for the case where every pending group finishes in dispatch order and one draw has an unresolved request. Authenticate the two captures, assignments, prior IDs and digest as above. Independently verify the native close and rejection evidence. Supply the rejected draw’s `group_uid`, `episode_id`, `sample_index`, `uncertain_requests`, `filter_disposition` and `finish_disposition` in `record`. See `settlement_example()` in `tests/unit/test_pear_training_sr.py` for synthetic inputs.
+
+The comparison preserves all earlier events and completed groups. It checks that no group was replaced or selected and that the rejected draw closed without a grade or release. Its entire group stays ineligible. The suite rates count all graded draws across the resulting snapshot, including the other draws in that group. Ungraded draws are reported separately. The default returns `None`. A preview gives no authority to release a slot or resume collection.
+
 ### Matched CP10–14 handoff
 
 1. Start with the verified CP7 predecessor. Pass the seven ordered CP8–14 records and their observations to `tracking.pear_matched_libero.matched_chain` with the expected lineage, model revision, recipe and checkpoint digests. Each observation needs the original journal and the bound commit, serving, ACK, policy, checkpoint and durable records. The five returned entries establish release lineage only.

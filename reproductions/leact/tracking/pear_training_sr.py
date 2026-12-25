@@ -329,3 +329,174 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+
+
+def _settled_group(group, policy, ids, rejection):
+    """Check one complete group, including the one withheld native release."""
+    rows = group["episodes"]
+    result = _native(group, policy, ids)
+    verdict = group["filter"]
+    held = group["group_uid"] == rejection["group_uid"]
+    healthy = result["graded"] == 8
+    need(
+        group["native_lane_release_verified"] is (not held)
+        and all(
+            verdict[key] == group[key]
+            for key in ("group_uid", "config_id", "policy_snapshot_sha256")
+        )
+        and verdict["infrastructure_ok"] is healthy
+        and verdict["usable"] is (healthy and 0 < result["successes"] < 8)
+        and type(verdict["disposition"]) is str
+        and verdict["disposition"],
+        "inconsistent release or filter",
+    )
+    if healthy:
+        outcomes = [
+            e["native_reward"] for e in sorted(rows, key=lambda e: e["sample_index"])
+        ]
+        need(
+            outcomes == verdict["native_outcomes"]
+            and all(number(value) for value in verdict["native_outcomes"])
+            and type(verdict["native_successes"]) is int
+            and result["successes"] == verdict["native_successes"],
+            "changed filter outcomes",
+        )
+    if held:
+        need(
+            result["graded"] == 7
+            and verdict["native_outcomes"] is None
+            and verdict["disposition"] == rejection["filter_disposition"],
+            "expected one excluded draw",
+        )
+    for draw in rows:
+        rejected = held and draw["sample_index"] == rejection["sample_index"]
+        need(
+            draw["native_open_invoked"]
+            is draw["native_close_completed"]
+            is draw["sampled_policy_episode"]
+            is True
+            and draw["uncertain_requests"]
+            == (rejection["uncertain_requests"] if rejected else [])
+            and (draw["episode_id"] == rejection["episode_id"]) is rejected
+            and (not rejected or draw["status"] == "infrastructure_error"),
+            "changed rejection or outstanding draw",
+        )
+    return result
+
+
+def settlement(
+    before, after, *, rejection, prior_episode_ids, prior_ids_sha256, preview=False
+):
+    """Compare authenticated snapshots across a drain with one rejected draw.
+
+    Require the independent rejection record and prior ID digest. Return only
+    aggregate counts for the entire settled population, before selection.
+    """
+    need(type(preview) is bool, "literal preview flag")
+    if not preview:
+        return None
+
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+
+    def context(state):
+        return {
+            k: v for k, v in state.items() if k not in ("groups", "events", "available")
+        }
+
+    old, new = before["groups"], after["groups"]
+    policy = before["policy_snapshot_sha256"]
+    need(
+        all(
+            type(k) is str and k
+            for k in (before["lineage_id"], before["initial_checkpoint_sha256"], policy)
+        )
+        and before["old_episode_gradient_or_rng_state_imported"] is False
+        and canonical(context(before)) == canonical(context(after))
+        and list(old) == list(new),
+        "different collection or dispatch order",
+    )
+    done = _event_prefix(before)
+    held = rejection["group_uid"]
+    need(
+        _event_prefix(after) == new.keys()
+        and held in old
+        and held not in done
+        and type(rejection["sample_index"]) is int
+        and rejection["sample_index"] in range(8)
+        and type(rejection["uncertain_requests"]) is list
+        and rejection["uncertain_requests"]
+        and all(type(v) is str and v for v in rejection["uncertain_requests"])
+        and type(rejection["finish_disposition"]) is str
+        and rejection["finish_disposition"],
+        "missing completion or rejection",
+    )
+    need(
+        isinstance(prior_episode_ids, (list, tuple, set, frozenset)),
+        "episode roster required",
+    )
+    ids = set(prior_episode_ids)
+    need(
+        len(ids) == len(prior_episode_ids)
+        and all(type(uid) is str and uid for uid in ids)
+        and sha256(canonical(sorted(ids)).encode()).hexdigest() == prior_ids_sha256,
+        "invalid prior episode roster",
+    )
+    finishes = []
+    suites = {LIB: [], REASON: []}
+    available, previous = {}, {}
+    annotations = {
+        "episodes",
+        "filter",
+        "native_lane_release_verified",
+        "rollout_verified_reference",
+    }
+    for index, (uid, group) in enumerate(new.items()):
+        suite = group["suite"]
+        family = group["family"]
+        need(
+            suite in suites
+            and family == ("manipulation" if suite == LIB else "reasoning")
+            and group["policy_snapshot_sha256"] == policy
+            and group["lineage_id"] == before["lineage_id"]
+            and type(group["group_size"]) is int
+            and group["group_size"] == 8
+            and group["routing_dispatch_ordinal"] == index
+            and group.get("selected", False) is False,
+            "crossed assignment",
+        )
+        prior = old[uid]
+        if uid in done:
+            need(canonical(prior) == canonical(group), "rewritten completed group")
+        else:
+            original = {k: v for k, v in group.items() if k not in annotations}
+            original["status"] = "inflight"
+            need(canonical(original) == canonical(prior), "changed inflight assignment")
+            disposition = (
+                rejection["finish_disposition"]
+                if uid == held
+                else group["filter"]["disposition"]
+            )
+            finishes.append(
+                dict(event="finish", group_uid=uid, disposition=disposition)
+            )
+        stats = _settled_group(group, policy, ids, rejection)
+        suites[suite].append(stats)
+        if stats["usable"]:
+            available[family] = available.get(family, 0) + 1
+            if uid in done:
+                previous[family] = previous.get(family, 0) + 1
+    need(
+        canonical(after["events"]) == canonical(before["events"] + finishes)
+        and canonical(before["available"]) == canonical(previous)
+        and canonical(after["available"]) == canonical(available),
+        "unexpected events or availability",
+    )
+    return dict(
+        preserved_events=len(before["events"]),
+        finished_groups=len(finishes),
+        quarantined_groups=1,
+        usable_groups=available,
+        libero=rate(suites[LIB]),
+        reasoning=rate(suites[REASON]),
+    )

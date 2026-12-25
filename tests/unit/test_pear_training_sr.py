@@ -319,3 +319,170 @@ def test_prior_episode_roster_covers_both_states():
         state["groups"]["two"]["episodes"].pop()
     with pytest.raises(ValueError):
         completion(before, after)
+
+
+def settlement_example():
+    """Two newly closed assignments and one previously finished group."""
+    after = capture()
+    after.update(
+        lineage_id="run", events=[], available=dict(reasoning=1, manipulation=1)
+    )
+    groups = after["groups"]
+    groups.pop("waiting")
+    rejected = dict(
+        group_uid="two",
+        episode_id="two-7",
+        sample_index=7,
+        uncertain_requests=["pending"],
+        filter_disposition="excluded",
+        finish_disposition="withheld",
+    )
+    for index, (uid, group) in enumerate(groups.items()):
+        group.update(
+            family="reasoning" if group["suite"] == sr.REASON else "manipulation",
+            lineage_id="run",
+            policy_snapshot_sha256="policy",
+            group_size=8,
+            dispatch_index=index,
+            routing_dispatch_ordinal=index,
+            native_lane_release_verified=uid != "two",
+            sampling=dict(draw=index),
+            rollout_route=dict(group_uid=uid, slot="example"),
+        )
+        for row in group["episodes"]:
+            row.update(
+                native_open_invoked=True,
+                native_close_completed=True,
+                sampled_policy_episode=True,
+                uncertain_requests=["pending"] if row["episode_id"] == "two-7" else [],
+            )
+        outcomes = [e["native_reward"] for e in group["episodes"]]
+        group["filter"].update(
+            group_uid=uid,
+            config_id=group["config_id"],
+            policy_snapshot_sha256="policy",
+            disposition="excluded" if uid == "two" else "usable",
+            infrastructure_ok=uid != "two",
+            native_outcomes=outcomes if uid != "two" else None,
+            native_successes=sum(outcomes) if uid != "two" else None,
+        )
+        after["events"].append(dict(event="dispatch", group_uid=uid))
+    after["events"].append(
+        dict(event="finish", group_uid="other", disposition="usable")
+    )
+    before = deepcopy(after)
+    before["available"].pop("manipulation")
+    for uid, disposition in [("one", "usable"), ("two", "withheld")]:
+        assigned = before["groups"][uid]
+        assigned.update(status="inflight")
+        for key in ("episodes", "filter", "native_lane_release_verified"):
+            assigned.pop(key)
+        after["events"].append(
+            dict(event="finish", group_uid=uid, disposition=disposition)
+        )
+    prior = ["earlier"]
+    return (
+        before,
+        after,
+        dict(
+            rejection=rejected,
+            prior_episode_ids=prior,
+            prior_ids_sha256=sha256(json.dumps(prior).encode()).hexdigest(),
+        ),
+    )
+
+
+def test_settlement_preview_keeps_ungraded_draws():
+    before, after, options = settlement_example()
+    saved = deepcopy((before, after, options))
+    assert sr.settlement(None, None, **options) is None
+    with pytest.raises(ValueError):
+        sr.settlement(before, after, preview=1, **options)
+    assert sr.settlement(before, after, preview=True, **options) == dict(
+        preserved_events=4,
+        finished_groups=2,
+        quarantined_groups=1,
+        usable_groups=dict(reasoning=1, manipulation=1),
+        libero=dict(
+            groups=2, successes=1, graded=15, failures=14, ungraded=1, pct=6.667
+        ),
+        reasoning=dict(
+            groups=1, successes=4, graded=8, failures=4, ungraded=0, pct=50.0
+        ),
+    )
+    assert (before, after, options) == saved
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda a: a.update(lineage_id="other"),
+        lambda a: a.update(initial_checkpoint_sha256="another"),
+        lambda a: a.update(old_episode_gradient_or_rng_state_imported=True),
+        lambda a: a.update(unexpected=True),
+        lambda a: a.update(groups=dict(reversed(list(a["groups"].items())))),
+        lambda a: a["groups"]["other"].update(note="rewritten"),
+        lambda a: a["groups"]["one"].update(selected=True),
+        lambda a: a["groups"]["one"]["sampling"].update(draw=False),
+        lambda a: a["groups"]["one"]["rollout_route"].update(slot="changed"),
+        lambda a: a["events"][0].update(extra=True),
+        lambda a: a["events"][-1].update(disposition="usable"),
+        lambda a: a["events"][-2].update(disposition="excluded"),
+        lambda a: a["events"][-1].update(extra=True),
+        lambda a: a["events"].pop(),
+        lambda a: a["events"].append(dict(event="dispatch", group_uid="next")),
+        lambda a: a.update(events=a["events"][:-2] + a["events"][-2:][::-1]),
+        lambda a: a["available"].update(manipulation=True),
+        lambda a: a["groups"]["one"]["episodes"].pop(),
+        lambda a: a["groups"]["one"]["episodes"][0].update(episode_id="other-0"),
+        lambda a: a["groups"]["one"]["episodes"][0].update(episode_id="earlier"),
+        lambda a: a["groups"]["one"]["episodes"][0].update(
+            policy_snapshot_sha256="other"
+        ),
+        lambda a: a["groups"]["one"]["episodes"][0].update(
+            sampled_policy_episode=False
+        ),
+        lambda a: a["groups"]["one"]["episodes"][0].update(
+            uncertain_requests=["another"]
+        ),
+        lambda a: a["groups"]["one"]["filter"].update(native_successes=7),
+        lambda a: a["groups"]["one"]["filter"].update(native_successes=True),
+        lambda a: a["groups"]["one"]["filter"].update(group_uid="two"),
+        lambda a: a["groups"]["one"]["filter"].update(native_outcomes=[True] + [0] * 7),
+        lambda a: a["groups"]["one"].update(native_lane_release_verified=False),
+        lambda a: a["groups"]["two"].update(native_lane_release_verified=True),
+        lambda a: a["groups"]["two"]["episodes"][-1].update(native_reward=0),
+        lambda a: a["groups"]["two"]["episodes"][-1].update(native_open_invoked=False),
+        lambda a: a["groups"]["two"]["episodes"][-1].update(
+            native_close_completed=False
+        ),
+        lambda a: a["groups"]["two"]["episodes"][-1].update(uncertain_requests=[]),
+        lambda a: a["groups"]["two"]["filter"].update(infrastructure_ok=True),
+        lambda a: a["groups"]["two"]["filter"].update(usable=True),
+        lambda a: a["groups"]["two"]["filter"].update(native_outcomes=[]),
+    ],
+)
+def test_settlement_rejects_changes(change):
+    before, after, options = settlement_example()
+    change(after)
+    with pytest.raises(ValueError):
+        sr.settlement(before, after, preview=True, **options)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda b, o: b["available"].update(manipulation=1),
+        lambda b, o: o.update(prior_ids_sha256="different"),
+        lambda b, o: o["rejection"].update(group_uid="other"),
+        lambda b, o: o["rejection"].update(episode_id="two-0"),
+        lambda b, o: o["rejection"].update(sample_index=0),
+        lambda b, o: o["rejection"].update(filter_disposition="usable"),
+        lambda b, o: o["rejection"].update(uncertain_requests=["another"]),
+    ],
+)
+def test_settlement_checks_independent_inputs(change):
+    before, after, options = settlement_example()
+    change(before, options)
+    with pytest.raises(ValueError):
+        sr.settlement(before, after, preview=True, **options)
