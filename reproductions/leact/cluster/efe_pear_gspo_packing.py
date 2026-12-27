@@ -404,11 +404,33 @@ def _margin_exchange(costs, spare):
     return None if best is None else best[-2:]
 
 
+def _cold_requirements(values):
+    """Fixed startup peaks in host order, with zero for replay-only comparisons."""
+    if values is None:
+        return (0,) * 4
+    need(
+        isinstance(values, (list, tuple))
+        and len(values) == 4
+        and all(type(n) is int and n >= 0 for n in values),
+        "expected four nonnegative startup requirements in bytes",
+    )
+    return tuple(values)
+
+
 def compare_host_margins(
-    lengths, order, *, budgets, sampled_free, reserve, target, preview=False
+    lengths,
+    order,
+    *,
+    budgets,
+    sampled_free,
+    reserve,
+    target,
+    cold_required_bytes=None,
+    preview=False,
 ):
     """Preview extra room after a budget repair. All memory inputs are bytes.
 
+    Optional startup requirements include their own reserves and apply to both layouts.
     The target stops the search. It is not a guarantee of physical capacity.
     """
     need(type(preview) is bool, "literal preview flag required")
@@ -419,6 +441,11 @@ def compare_host_margins(
         and len(sampled_free) == 4
         and all(type(n) is int and n > 0 for n in (*sampled_free, reserve, target)),
         "expected four positive samples, a reserve and a target in bytes",
+    )
+    cold = _cold_requirements(cold_required_bytes)
+    need(
+        all(startup < free for startup, free in zip(cold, sampled_free, strict=True)),
+        "insufficient sampled headroom for startup",
     )
     first = compare_host_budgets(lengths, order, budgets=budgets, preview=True)
     baseline = first["proposed_order"]
@@ -470,8 +497,8 @@ def compare_host_margins(
 
     def margins(peaks):
         return [
-            free - reserve - peak
-            for free, peak in zip(sampled_free, peaks, strict=True)
+            free - max(startup, peak + reserve)
+            for free, startup, peak in zip(sampled_free, cold, peaks, strict=True)
         ]
 
     need(sum(planned) == initial_total, "changed total host charge")
@@ -479,15 +506,19 @@ def compare_host_margins(
     before = margins(first["proposed_peaks"])
     after = margins(peaks)
     need(min(after) >= min(before) > 0, "reduced minimum sampled margin")
-    return {
+    replay = [n + reserve for n in planned]
+    result = {
         "planning_only": True,
         "baseline_order": baseline,
         "proposed_order": proposal,
         "planned_bytes": planned,
-        "required_bytes": [n + reserve for n in planned],
+        "required_bytes": [max(cold[i % 4], n) for i, n in enumerate(replay)],
         "initial_margin_bytes": before,
         "proposed_margin_bytes": after,
     }
+    if cold_required_bytes is not None:
+        result["replay_required_bytes"] = replay
+    return result
 
 
 def _projection_phase(records):
@@ -522,11 +553,13 @@ def audit_packing_projection(
     budgets=None,
     sampled_free=None,
     reserve=None,
+    cold_required_bytes=None,
     preview=False,
 ):
     """Compare an inert plan with independent selection, loss and packing evidence.
 
     A partial prefix reports the first missing record without touching the plan.
+    With startup peaks, both replay and effective charges must match exactly.
     All memory values are bytes. This check has no scheduling effects.
     """
     need(type(preview) is bool, "literal preview flag required")
@@ -596,6 +629,12 @@ def audit_packing_projection(
     planned = integers(plan.get("planned_bytes"), 64)
     required = integers(plan.get("required_bytes"), 64)
     need(type(reserve) is int and reserve > 0, "positive reserve required")
+    cold = _cold_requirements(cold_required_bytes)
+    replay = (
+        integers(plan.get("replay_required_bytes"), 64)
+        if cold_required_bytes is not None
+        else None
+    )
     for i, charge in enumerate(planned):
         ranks = order[8 * i : 8 * i + 8]
         need(
@@ -603,6 +642,12 @@ def audit_packing_projection(
             and charge <= limits[i % 4],
             "wrong or excessive host charge",
         )
+        if replay is not None:
+            need(
+                replay[i] == charge + reserve
+                and required[i] == max(cold[i % 4], replay[i]),
+                "incorrect replay or effective requirement",
+            )
         need(
             charge + reserve <= required[i] < free[i % 4],
             "insufficient reserve or sampled headroom",

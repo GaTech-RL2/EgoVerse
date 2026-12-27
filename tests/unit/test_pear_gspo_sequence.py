@@ -759,3 +759,157 @@ def test_packing_projection_rejects_drift(change):
     change(packet)
     with pytest.raises(ValueError):
         p.audit_packing_projection(**packet, preview=True)
+
+
+@pytest.mark.parametrize("host", range(4))
+@pytest.mark.parametrize("room", [-1, 0, 1])
+def test_startup_margin_is_strict_for_short_histories(host, room):
+    peak = p.node_peak([1] * 8)
+    reserve = 3
+    replay = peak + reserve
+    cold = [0] * 4
+    cold[host] = replay + 11
+    free = [replay + 20] * 4
+    free[host] = cold[host] + room
+    packet = dict(
+        lengths=[1] * 512,
+        order=list(range(512)),
+        budgets=[peak] * 4,
+        reserve=reserve,
+        sampled_free=free,
+        target=2,
+    )
+    legacy = p.compare_host_margins(**packet, preview=True)
+    assert "replay_required_bytes" not in legacy
+    assert min(legacy["initial_margin_bytes"]) == 11 + room
+    packet["cold_required_bytes"] = cold
+    assert p.compare_host_margins(**packet) is None
+    if room <= 0:
+        with pytest.raises(ValueError, match="headroom"):
+            p.compare_host_margins(**packet, preview=True)
+        return
+    result = p.compare_host_margins(**packet, preview=True)
+    assert result["baseline_order"] == result["proposed_order"] == packet["order"]
+    assert result["planning_only"] is True
+    assert result["replay_required_bytes"] == [replay] * 64
+    assert result["required_bytes"][host::4] == [cold[host]] * 16
+    assert result["initial_margin_bytes"] == result["proposed_margin_bytes"]
+    assert min(result["initial_margin_bytes"]) == room
+
+
+def test_startup_margin_uses_one_host_bound_across_actual_swaps():
+    packet = margin_example([8] + [12] * 7)
+    free = [n + 100 for n in packet["sampled_free"]]
+    packet["sampled_free"] = free
+    prior = p.compare_host_margins(**packet, preview=True)
+    assert prior["proposed_order"] != prior["baseline_order"]
+    assert min(prior["initial_margin_bytes"]) > 1
+    # Host 0 is startup limited in both layouts. Host 2 receives longer histories.
+    cold = (free[0] - 1, 0, free[2] - prior["initial_margin_bytes"][2] + 1, 0)
+    result = p.compare_host_margins(**packet, cold_required_bytes=cold, preview=True)
+    assert result["planning_only"] is True
+    for key in ("baseline_order", "proposed_order", "planned_bytes"):
+        assert result[key] == prior[key]
+    assert result["replay_required_bytes"] == prior["required_bytes"]
+    for layout, key in (
+        ("baseline_order", "initial_margin_bytes"),
+        ("proposed_order", "proposed_margin_bytes"),
+    ):
+        ranks = result[layout]
+        requirements = [
+            max(
+                cold[i // 8 % 4],
+                p.node_peak([packet["lengths"][j] for j in ranks[i : i + 8]])
+                + packet["reserve"],
+            )
+            for i in range(0, 512, 8)
+        ]
+        assert result[key] == [free[j] - max(requirements[j::4]) for j in range(4)]
+        assert min(result[key]) == 1
+        if layout == "proposed_order":
+            assert result["required_bytes"] == requirements
+    assert free[2] - result["initial_margin_bytes"][2] == cold[2]
+    assert free[2] - result["proposed_margin_bytes"][2] > cold[2]
+
+
+def startup_example():
+    packet = projection_example()
+    replay = packet["plan"]["required_bytes"]
+    cold = [replay[0] + 5, 0, replay[2], replay[7] + 1]
+    packet["cold_required_bytes"] = cold
+    packet["plan"]["replay_required_bytes"] = replay
+    packet["plan"]["required_bytes"] = [
+        max(cold[i % 4], n) for i, n in enumerate(replay)
+    ]
+    packet["sampled_free"] = [n + 30 for n in packet["sampled_free"]]
+    return packet
+
+
+@pytest.mark.parametrize("host", range(4))
+@pytest.mark.parametrize("room", [-1, 0, 1])
+def test_startup_projection_needs_strict_room_at_the_host_peak(host, room):
+    packet = startup_example()
+    peak = max(packet["plan"]["required_bytes"][host::4])
+    packet["sampled_free"][host] = peak + room
+    if room <= 0:
+        with pytest.raises(ValueError, match="headroom"):
+            p.audit_packing_projection(**packet, preview=True)
+        return
+    result = p.audit_packing_projection(**packet, preview=True)
+    assert result["planning_only"] and result["missing"] is None
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 60, 63])
+@pytest.mark.parametrize(
+    "key", ["planned_bytes", "replay_required_bytes", "required_bytes"]
+)
+@pytest.mark.parametrize("delta", [-1, 1])
+def test_startup_projection_rejects_understated_and_inflated_bytes(index, key, delta):
+    packet = startup_example()
+    packet["plan"][key][index] += delta
+    with pytest.raises(ValueError, match=r"charge|requirement"):
+        p.audit_packing_projection(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "bad", [[], [1] * 3, [1] * 5, [1, 2, 3, -1], [1, 2, 3, True], [1, 2, 3, 4.0]]
+)
+def test_startup_requirements_are_four_nonnegative_integer_counts(bad):
+    margins = margin_example([8] + [12] * 7)
+    with pytest.raises(ValueError, match="startup"):
+        p.compare_host_margins(**margins, cold_required_bytes=bad, preview=True)
+    packet = startup_example()
+    packet["cold_required_bytes"] = bad
+    with pytest.raises(ValueError, match="startup"):
+        p.audit_packing_projection(**packet, preview=True)
+
+
+@pytest.mark.parametrize("bad", [None, [1] * 63, [1] * 65, [True] * 64, [1.0] * 64])
+def test_startup_projection_requires_complete_replay_charges(bad):
+    packet = startup_example()
+    plan = packet["plan"]
+    if bad is None:
+        del plan["replay_required_bytes"]
+    else:
+        plan["replay_required_bytes"] = bad
+    with pytest.raises(ValueError, match="integer vector"):
+        p.audit_packing_projection(**packet, preview=True)
+    packet["records"]["plan"] = False
+    assert p.audit_packing_projection(**packet, preview=True)["missing"] == "plan"
+
+
+def test_startup_keeps_the_margin_regression_check():
+    packet = margin_example([8] + [12] * 7)
+    for host in (0, 1, 3):
+        packet["sampled_free"][host] += 10 * packet["target"]
+    with pytest.raises(ValueError, match="sampled margin"):
+        p.compare_host_margins(**packet, cold_required_bytes=[1] * 4, preview=True)
+
+
+@pytest.mark.parametrize("delta", [-1, 1])
+def test_startup_rechecks_matching_edits_to_all_charge_vectors(delta):
+    packet = startup_example()
+    for name in ("planned_bytes", "replay_required_bytes", "required_bytes"):
+        packet["plan"][name][61] += delta
+    with pytest.raises(ValueError, match="charge"):
+        p.audit_packing_projection(**packet, preview=True)

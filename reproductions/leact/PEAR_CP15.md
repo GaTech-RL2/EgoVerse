@@ -36,6 +36,10 @@ The comparison first recomputes the budget repair. An order that already fits st
 
 The default result is `None`. A preview returns the repaired and proposed orders, 64 planned charges and their requirements including the reserve. The four margins for each order use the samples minus peak requirements. An unavailable repair, insufficient sampled headroom or a decrease in the minimum sampled margin raises `ValueError`. See `margin_example()` in `test_pear_gspo_sequence.py`. The target is a stopping rule. These estimates cannot establish current physical capacity.
 
+If startup has its own memory peak, pass `cold_required_bytes` with four independently verified nonnegative byte counts in host order. Include each startup reserve in that value. The same four peaks apply to every batch in both layouts. Each host needs the larger of its startup value and its replay charge plus `reserve`. That requirement must stay strictly below the host’s free-memory sample. Startup does not affect the exchange search.
+
+With this option, the report gives all 64 replay requirements in `replay_required_bytes` and the corresponding maxima in `required_bytes`. Both sets of margins use the effective peaks. Omitting the option keeps the original replay-only comparison.
+
 ### Checking a supplied packing projection
 
 Call `audit_packing_projection` in the same module with `preview=True`. The default is disabled. See `projection_example()` in `tests/unit/test_pear_gspo_sequence.py` for a synthetic example. Supply Boolean flags for publication, journal, profile and request, then a reply count of zero or one and a Boolean plan flag. The preview reports the first missing record without reading the plan. Duplicate replies and records after a gap raise `ValueError`.
@@ -43,6 +47,8 @@ Call `audit_packing_projection` in the same module with `preview=True`. The defa
 For a complete sequence, independently verify the expected context, update, prior and new cohort IDs, selection, generated token count and rank order. Supply canonical bytes for the expected projected objective and original loss. The audit compares those bytes with the plan and checks the sample’s cohort, token count and 512 complete lengths. It never parses or runs source.
 
 In batch and host order, supply all 64 planned charges and requirements in bytes. Each charge must match `node_peak` for its eight ranks and fit that host’s budget. A requirement must include at least the supplied positive reserve and stay strictly below the corresponding free-memory sample. The caller authenticates the records and derives the expected values independently. A match cannot establish live capacity or authorize execution.
+
+To check startup as well, pass `cold_required_bytes` as above and supply all 64 `replay_required_bytes` in the plan. Each must equal its planned charge plus the reserve. Each `required_bytes` entry must equal the larger of that replay requirement and the startup value for the same host. See `startup_example()` in the sequence tests.
 
 ## Rollout experiments
 
