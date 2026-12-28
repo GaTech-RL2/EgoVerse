@@ -20,6 +20,18 @@ The preview multiplies the complete episode loss once after clipping. The origin
 
 The second return value reports the weight, active clipping and lower and upper bounds on the squared norm of the episode’s logit gradient before rank averaging. The bounds assume full-vocabulary normalization and distinct logits per position. They scale with the square of the weight and describe neither a model parameter gradient nor a training result. See the synthetic examples in `test_pear_gspo_sequence.py`.
 
+### Checking task support and token credit offline
+
+The sequence module has three optional checks. Each returns `None` unless you set `preview=True`. They leave the sampler, sequence loss and suite weights unchanged. Authenticate the training roster, rollout records and report provenance separately.
+
+- `training_task_support(tasks, seen, probabilities)` checks probabilities over exactly 30 training tasks. Supply two sets and a distribution keyed by the full roster. Until coverage is complete, all mass goes uniformly to unseen tasks. Afterwards each task gets at least `0.2 / 30`.
+- `dr_grpo_preview(current_logp, behavior_logp, rewards=..., index=..., generated_tokens=...)` returns a Dr. GRPO comparison loss and detached metrics for one complete response. Pass aligned FP32 or FP64 vectors of chosen-token log probabilities, frozen behavior scores, eight binary rewards and the zero-based draw index. Use the default `world_size=1` locally or 32 when a subsequent reduction averages over 32 ranks.
+- `dr_grpo_credit(groups, reports)` compares totals by suite. See `credit_cohort()` in `tests/unit/test_pear_gspo_sequence.py` for the input format. Supply 56 standard groups and eight reasoning groups with eight draws each. Each episode needs a unique ID, generated length and reward. Match each to one completed backward report with zero optimizer calls and the preview's detached `metrics`. Order does not matter.
+
+The comparison subtracts the group mean reward from each draw and divides the token sum by `512 × 256000`. It caps token ratios above 1.2 for positive centered rewards and floors them below 0.8 for negative ones. Ratios of 2 and 0.5 have the same mean log ratio as two unit ratios, yet one token clips for a positive reward. A sequence ratio alone cannot reconstruct these metrics.
+
+The reducer sums generated tokens, absolute gradients and squared gradients with respect to the chosen log probabilities after mean reduction. It uses the first and second sums of the ratios that survive clipping. These figures describe a hypothetical token loss. They cannot establish model parameter gradients, optimizer effects or historical token ratios.
+
 ### Comparing a rejected planning limit with a proposed limit
 
 Use `cluster.efe_pear_gspo_packing.compare_limits(lengths, order, lower_limit=low, proposed_limit=high, reserve=extra, sampled_free=free, preview=True)` with complete lengths and an independently verified permutation. Supply positive byte counts and one effective free-memory sample for each of the four hosts. The default result is `None`.

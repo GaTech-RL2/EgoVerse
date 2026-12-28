@@ -299,3 +299,213 @@ def suite_loss_preview(
         unweighted_logit_gradient_sq=(lower, 2 * lower),
         logit_gradient_sq=(weighted, 2 * weighted),
     )
+
+
+def training_task_support(tasks, seen, probabilities, *, preview=False):
+    """Check a saved distribution against an independent training roster."""
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    need(
+        isinstance(tasks, (set, frozenset))
+        and len(tasks) == 30
+        and all(type(name) is str and name.strip() for name in tasks)
+        and isinstance(seen, (set, frozenset))
+        and seen <= tasks
+        and type(probabilities) is dict
+        and probabilities.keys() == tasks,
+        "different training task roster",
+    )
+    need(
+        all(type(p) in (int, float) and 0 <= p <= 1 for p in probabilities.values())
+        and math.isclose(math.fsum(probabilities.values()), 1, rel_tol=1e-12),
+        "invalid task probabilities",
+    )
+    unseen = tasks - seen
+    if unseen:
+        need(
+            all(
+                p == (1 / len(unseen) if task in unseen else 0)
+                for task, p in probabilities.items()
+            ),
+            "expected uniform coverage of unseen tasks",
+        )
+    else:
+        need(min(probabilities.values()) >= 0.2 / 30, "insufficient task support")
+    return "training_task_support_consistent"
+
+
+def _centered_rewards(rewards):
+    need(
+        type(rewards) in (list, tuple)
+        and len(rewards) == 8
+        and all(type(r) in (int, float) and r in (0, 1) for r in rewards),
+        "expected eight binary training rewards",
+    )
+    mean = sum(rewards) / 8
+    return [reward - mean for reward in rewards]
+
+
+def dr_grpo_preview(
+    current_logp,
+    behavior_logp,
+    *,
+    rewards,
+    index,
+    generated_tokens,
+    world_size=1,
+    preview=False,
+):
+    """Compute a token-clipped Dr. GRPO loss and detached diagnostics.
+
+    Both inputs cover all generated positions of one episode. The scale
+    compensates for a subsequent mean over ranks, without doing a reduction.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    import torch
+
+    need(type(index) is int and 0 <= index < 8, "invalid draw index")
+    advantage = _centered_rewards(rewards)[index]
+    need(type(world_size) is int and world_size in (1, 32), "unknown world size")
+    need(
+        type(generated_tokens) is int
+        and 1 <= generated_tokens <= 256000
+        and all(
+            isinstance(x, torch.Tensor)
+            and x.dtype in (torch.float32, torch.float64)
+            and x.shape == (generated_tokens,)
+            and torch.isfinite(x).all()
+            and (x <= 0).all()
+            for x in (current_logp, behavior_logp)
+        )
+        and not behavior_logp.requires_grad,
+        "expected complete log probabilities and frozen behavior",
+    )
+    old = behavior_logp.to(device=current_logp.device, dtype=torch.float64)
+    ratios = (current_logp.double() - old).exp()
+    need(torch.isfinite(ratios).all() and (ratios > 0).all(), "invalid token ratio")
+    if advantage > 0:
+        values = ratios.clamp_max(1.2)
+    elif advantage < 0:
+        values = ratios.clamp_min(0.8)
+    else:
+        values = ratios
+    active = values == ratios
+    retained = ratios.detach()[active]
+    scale = -advantage * world_size / (512 * 256000)
+    if retained.numel():
+        need(
+            retained.max().item() * abs(scale) <= torch.finfo(current_logp.dtype).max,
+            "token gradient overflow",
+        )
+    stats = dict(
+        available=True,
+        generated_tokens=generated_tokens,
+        centered_reward=advantage,
+        clipped=generated_tokens - retained.numel(),
+        ratio_sum=retained.sum().item(),
+        squared_ratio_sum=retained.square().sum().item(),
+    )
+    _credit_moments(stats, generated_tokens, advantage)
+    return values.sum() * scale, stats
+
+
+def _credit_moments(stats, length, advantage):
+    from sys import float_info
+
+    need(
+        type(stats) is dict
+        and stats.get("available") is True
+        and type(stats.get("generated_tokens")) is int
+        and stats["generated_tokens"] == length
+        and type(stats.get("centered_reward")) in (float, int)
+        and stats["centered_reward"] == advantage,
+        "unavailable or inconsistent token report",
+    )
+    clipped = stats.get("clipped")
+    first, second = stats.get("ratio_sum"), stats.get("squared_ratio_sum")
+    need(
+        type(clipped) is int
+        and 0 <= clipped <= length
+        and (advantage != 0 or clipped == 0)
+        and all(
+            type(x) in (float, int) and 0 <= x <= float_info.max
+            for x in (first, second)
+        ),
+        "invalid token moments",
+    )
+    kept = length - clipped
+    if not kept:
+        need(first == second == 0, "unexpected moments for fully clipped episode")
+        return first, second
+    # For nonnegative ratios, L2 <= L1 <= sqrt(count) * L2.
+    tolerance = 1 + 1e-12
+    norm = math.sqrt(second)
+    need(
+        0 < norm <= first * tolerance
+        and first <= math.sqrt(kept) * norm * tolerance
+        and (advantage <= 0 or second <= 1.2 * first * tolerance)
+        and (advantage >= 0 or first * tolerance >= 0.8 * kept),
+        "inconsistent unclipped moments",
+    )
+    return first, second
+
+
+def dr_grpo_credit(groups, reports, *, preview=False):
+    """Compare post-reduction absolute and squared log-probability gradients.
+
+    Supply independently authenticated groups and detached reports. These
+    sums describe the counterfactual loss at the reported token ratios.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+
+    sizes = {"libero-pear-standard": 56, "procedural_reasoning": 8}
+    totals = {suite: dict(tokens=0, absolute=0.0, squared=0.0) for suite in sizes}
+    need(type(groups) in (list, tuple) and len(groups) == 64, "expected 64 groups")
+    expected = {}
+    for group in groups:
+        need(type(group) is dict, "missing group")
+        suite, draws = group.get("suite"), group.get("draws")
+        need(type(suite) is str and suite in sizes, "unknown training suite")
+        sizes[suite] -= 1
+        need(
+            type(draws) in (list, tuple) and all(type(draw) is dict for draw in draws),
+            "missing draws",
+        )
+        centered = _centered_rewards([draw.get("reward") for draw in draws])
+        for draw, advantage in zip(draws, centered, strict=True):
+            name, length = draw.get("episode_id"), draw.get("generated_tokens")
+            need(
+                type(name) is str
+                and name.strip()
+                and name not in expected
+                and type(length) is int
+                and 1 <= length <= 256000,
+                "invalid or repeated training episode",
+            )
+            expected[name] = suite, length, advantage
+    need(not any(sizes.values()), "unexpected training cohort")
+
+    need(type(reports) in (list, tuple) and len(reports) == 512, "expected 512 reports")
+    for row in reports:
+        need(type(row) is dict, "missing report")
+        name = row.get("episode_id")
+        need(type(name) is str and name in expected, "unknown or repeated report")
+        suite, length, advantage = expected.pop(name)
+        need(
+            row.get("suite") == suite
+            and row.get("backward_completed") is True
+            and type(row.get("optimizer_calls")) is int
+            and row["optimizer_calls"] == 0,
+            "inconsistent training report",
+        )
+        first, second = _credit_moments(row.get("metrics"), length, advantage)
+        scale = abs(advantage) / (512 * 256000)
+        totals[suite]["tokens"] += length
+        totals[suite]["absolute"] += first * scale
+        totals[suite]["squared"] += second * scale**2
+    return totals

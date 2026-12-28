@@ -1023,3 +1023,341 @@ def test_suite_loss_preview_preserves_the_episode_denominator():
     total = torch.stack(batch).reshape(16, 32).mean(dim=1).sum()
     assert total.item() == -(64 / 4 + 448) / 512
     assert torch.autograd.grad(total, score)[0].item() == total.item()
+
+
+def test_credit_previews_are_opt_in():
+    for func, kwargs in (
+        (g.training_task_support, dict(tasks=None, seen=None, probabilities=None)),
+        (
+            g.dr_grpo_preview,
+            dict(
+                current_logp=None,
+                behavior_logp=None,
+                rewards=None,
+                index=None,
+                generated_tokens=None,
+            ),
+        ),
+        (g.dr_grpo_credit, dict(groups=None, reports=None)),
+    ):
+        assert func(**kwargs) is None
+        with pytest.raises(ValueError, match="preview"):
+            func(**kwargs, preview=1)
+
+
+def test_training_task_support_through_coverage():
+    roster = [f"skill-{i}" for i in range(30)]
+    tasks = set(roster)
+    for count in range(len(tasks) + 1):
+        seen = set(roster[:count])
+        remaining = tasks - seen
+        if remaining:
+            probabilities = {t: int(t in remaining) / len(remaining) for t in tasks}
+        else:
+            probabilities = dict.fromkeys(tasks, 0.2 / len(tasks))
+            probabilities[roster[-1]] += 0.8
+        assert g.training_task_support(tasks, seen, probabilities, preview=True) == (
+            "training_task_support_consistent"
+        )
+
+
+@pytest.mark.parametrize(
+    "case", ["unknown", "missing", "extra", "mass", "nan", "seen", "floor"]
+)
+def test_training_task_support_rejects_drift(case):
+    tasks = {str(i) for i in range(30)}
+    seen = tasks.copy()
+    probabilities = dict.fromkeys(tasks, 1 / 30)
+    if case == "unknown":
+        seen.add("other")
+    elif case == "missing":
+        del probabilities["0"]
+    elif case == "extra":
+        probabilities["other"] = 0.0
+    elif case == "mass":
+        probabilities["0"] += 0.01
+    elif case == "nan":
+        probabilities["0"] = math.nan
+    elif case == "seen":
+        seen.remove("0")
+    else:
+        probabilities["1"] += probabilities["0"]
+        probabilities["0"] = 0
+    with pytest.raises(ValueError):
+        g.training_task_support(tasks, seen, probabilities, preview=True)
+
+
+@pytest.mark.parametrize("length", [1, 13, 256000])
+@pytest.mark.parametrize("world", [1, 32])
+@pytest.mark.parametrize("wins, index", [(0, 3), (2, 1), (6, 7), (8, 1)])
+def test_dr_grpo_constant_token_credit(length, world, wins, index):
+    torch = pytest.importorskip("torch")
+    current = torch.full((length,), -1.25, dtype=torch.double, requires_grad=True)
+    rewards = [int(i < wins) for i in range(8)]
+    loss, stats = g.dr_grpo_preview(
+        current,
+        current.detach(),
+        rewards=rewards,
+        index=index,
+        generated_tokens=length,
+        world_size=world,
+        preview=True,
+    )
+    value = (wins / 8 - rewards[index]) * world / 512 / 256000
+    assert loss.item() == pytest.approx(length * value, abs=1e-20)
+    assert stats["clipped"] == 0
+    assert stats["ratio_sum"] == stats["squared_ratio_sum"] == length
+    (grad,) = torch.autograd.grad(loss, current)
+    torch.testing.assert_close(
+        grad, torch.full_like(current, value), rtol=1e-14, atol=0
+    )
+
+
+@pytest.mark.parametrize("world", [1, 32])
+@pytest.mark.parametrize("index", [0, 5])
+def test_dr_grpo_clips_only_the_improving_side(world, index):
+    torch = pytest.importorskip("torch")
+    old = torch.full((5,), -4.0, dtype=torch.double)
+    ratios = torch.tensor([0.4, 0.67, 1.0, 1.05, 1.6], dtype=torch.double)
+    current = (old + ratios.log()).requires_grad_()
+    loss, stats = g.dr_grpo_preview(
+        current,
+        old,
+        rewards=[1, 1, 0, 0, 0, 0, 0, 0],
+        index=index,
+        generated_tokens=5,
+        world_size=world,
+        preview=True,
+    )
+    advantage = 0.75 if index == 0 else -0.25
+    expected = torch.minimum(ratios * advantage, ratios.clamp(0.8, 1.2) * advantage)
+    scale = world / (512 * 256000)
+    assert loss.item() == pytest.approx(-expected.sum().item() * scale, abs=1e-21)
+    assert stats["clipped"] == (1 if index == 0 else 2)
+    assert current.grad is None
+    assert not any(torch.is_tensor(value) for value in stats.values())
+    (grad,) = torch.autograd.grad(loss, current)
+    reference = -ratios * advantage * scale
+    if index == 0:
+        reference[-1] = 0
+    else:
+        reference[:2] = 0
+    torch.testing.assert_close(grad, reference, atol=0, rtol=1e-14)
+    assert stats["ratio_sum"] * abs(advantage) * scale == pytest.approx(
+        grad.abs().sum().item(), rel=1e-13, abs=0
+    )
+    assert stats["squared_ratio_sum"] * (advantage * scale) ** 2 == pytest.approx(
+        grad.square().sum().item(), rel=1e-13, abs=0
+    )
+
+
+def test_dr_grpo_sequence_mean_cannot_identify_clipped_tokens():
+    torch = pytest.importorskip("torch")
+    old = torch.full((3,), -3.0)
+    counts = []
+    for shifts in ([0.0, 0.0, 0.0], [0.5, -1.0, 0.5]):
+        current = old + torch.tensor(shifts)
+        assert g.ratio_metrics(current, old, 1)["sequence_ratio"] == 1
+        _, stats = g.dr_grpo_preview(
+            current,
+            old,
+            rewards=[1, 0] * 4,
+            index=0,
+            generated_tokens=3,
+            preview=True,
+        )
+        counts.append(stats["clipped"])
+    assert counts == [0, 2]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "bool",
+        "index",
+        "count",
+        "dim",
+        "missing",
+        "dtype",
+        "nan",
+        "positive",
+        "behavior_grad",
+        "reward",
+        "group",
+        "world",
+        "ratio",
+        "gradient",
+    ],
+)
+def test_dr_grpo_rejects_invalid_inputs(fault):
+    torch = pytest.importorskip("torch")
+    old = torch.full((4,), -2.0)
+    current = old.clone()
+    args = dict(rewards=[0, 1] * 4, index=0, generated_tokens=4, preview=True)
+    if fault == "bool":
+        args["index"] = False
+    elif fault == "index":
+        args["index"] = -1
+    elif fault == "count":
+        args["generated_tokens"] = 3
+    elif fault == "dim":
+        current = current.reshape(2, 2)
+    elif fault == "missing":
+        old = old[:-1]
+    elif fault == "dtype":
+        old = old.half()
+    elif fault == "nan":
+        current[2] = math.nan
+    elif fault == "positive":
+        old[0] = 1e-4
+    elif fault == "behavior_grad":
+        old.requires_grad_()
+    elif fault == "reward":
+        args["rewards"][4] = 0.5
+    elif fault == "group":
+        args["rewards"].pop()
+    elif fault == "world":
+        args["world_size"] = 2
+    else:
+        old[0] = -1000 if fault == "ratio" else -120
+    with pytest.raises(ValueError):
+        g.dr_grpo_preview(current, old, **args)
+
+
+def credit_cohort():
+    groups, reports = [], []
+    for i in range(64):
+        suite = "procedural_reasoning" if i % 8 == 0 else "libero-pear-standard"
+        draws = []
+        for j in range(8):
+            name = f"draw-{i}-{j}"
+            length = 1 + (i + j) % 5
+            draws.append(
+                dict(episode_id=name, reward=int(j < 3), generated_tokens=length)
+            )
+            metrics = dict(
+                available=True,
+                generated_tokens=length,
+                centered_reward=draws[-1]["reward"] - 3 / 8,
+                clipped=0,
+                ratio_sum=length,
+                squared_ratio_sum=length,
+            )
+            reports.append(
+                dict(
+                    episode_id=name,
+                    suite=suite,
+                    backward_completed=True,
+                    optimizer_calls=0,
+                    metrics=metrics,
+                )
+            )
+        groups.append(dict(suite=suite, draws=draws))
+    return groups, reports
+
+
+def test_dr_grpo_credit_agrees_with_mean_reduced_autograd():
+    torch = pytest.importorskip("torch")
+    groups, reports = credit_cohort()
+    expected = {}
+    for i, group in enumerate(groups):
+        rewards = [d["reward"] for d in group["draws"]]
+        total = expected.setdefault(
+            group["suite"], dict(tokens=0, absolute=0.0, squared=0.0)
+        )
+        for j, draw in enumerate(group["draws"]):
+            length = draw["generated_tokens"]
+            old = torch.full((length,), -3.5, dtype=torch.double)
+            shift = torch.linspace(-0.5, 0.5, length, dtype=torch.double)
+            current = (old + (-shift if j % 2 == 0 else shift)).requires_grad_()
+            loss, stats = g.dr_grpo_preview(
+                current,
+                old,
+                rewards=rewards,
+                index=j,
+                generated_tokens=length,
+                preview=True,
+                world_size=32,
+            )
+            reports[8 * i + j]["metrics"] = stats
+            (grad,) = torch.autograd.grad(loss / 32, current)
+            total["tokens"] += length
+            total["absolute"] += grad.abs().sum().item()
+            total["squared"] += grad.square().sum().item()
+    actual = g.dr_grpo_credit(groups, reports[::-1], preview=True)
+    for suite, total in expected.items():
+        assert actual[suite] == pytest.approx(total, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "group",
+        "draw",
+        "duplicate_draw",
+        "suite",
+        "mix",
+        "reward",
+        "length",
+        "missing",
+        "duplicate",
+        "unknown",
+        "misplaced",
+        "incomplete",
+        "optimizer",
+        "absent",
+        "unavailable",
+        "center",
+        "clipped",
+        "nan",
+        "inconsistent",
+        "bounds",
+    ],
+)
+def test_dr_grpo_credit_checks_complete_reports(fault):
+    groups, reports = credit_cohort()
+    draw = groups[0]["draws"][0]
+    report = reports[0]
+    stats = report["metrics"]
+    if fault == "group":
+        groups.pop()
+    elif fault == "draw":
+        groups[0]["draws"].pop()
+    elif fault == "duplicate_draw":
+        draw["episode_id"] = reports[1]["episode_id"]
+    elif fault == "suite":
+        groups[0]["suite"] = "test"
+    elif fault == "mix":
+        groups[0]["suite"] = groups[1]["suite"]
+    elif fault == "reward":
+        draw["reward"] = 0
+    elif fault == "length":
+        draw["generated_tokens"] += 1
+    elif fault == "missing":
+        reports.pop()
+    elif fault == "duplicate":
+        reports[1] = report
+    elif fault == "unknown":
+        report["episode_id"] = "other"
+    elif fault == "misplaced":
+        report["suite"] = reports[8]["suite"]
+    elif fault == "incomplete":
+        report["backward_completed"] = False
+    elif fault == "optimizer":
+        report["optimizer_calls"] = 1
+    elif fault == "absent":
+        del stats["ratio_sum"]
+    elif fault == "unavailable":
+        report["metrics"] = {"available": False}
+    elif fault == "center":
+        stats["centered_reward"] = 1
+    elif fault == "clipped":
+        stats["clipped"] = 1
+    elif fault == "nan":
+        stats["squared_ratio_sum"] = math.nan
+    elif fault == "inconsistent":
+        stats["squared_ratio_sum"] = 0.2
+    else:
+        stats.update(ratio_sum=2, squared_ratio_sum=4)
+    with pytest.raises(ValueError):
+        g.dr_grpo_credit(groups, reports, preview=True)
