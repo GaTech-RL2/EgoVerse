@@ -450,3 +450,157 @@ def test_recovered_publication_preserves_receipt_field_types():
     output["verified_512"]["marker"]["optimizer_calls"] = 0
     with pytest.raises(ValueError):
         intake.recovered_publication(terminal, output, receipt, preview=True, **args)
+
+
+def retention_packet(state="ahead"):
+    prefix = [
+        dict(step=i, checkpoint=sha(f"checkpoint {i}".encode())) for i in range(17)
+    ]
+    pairs, final = [], []
+    for step in range(8, 17):
+        early = f"start {step}".encode()
+        late = f"final {step}".encode() if step < 12 else early
+        prefix[step]["observation"] = sha(early)
+        final.append(sha(late))
+        pairs.append(dict(step=step, registered=early, latest=late))
+    index = None
+    if state != "absent":
+        index = dict(
+            step=17,
+            checkpoint=sha(b"next"),
+            prior=prefix[-1]["checkpoint"],
+            evidence=sha(b"ingestion"),
+        )
+    queue = deepcopy(prefix)
+    if state == "refreshed":
+        queue.append(deepcopy(index))
+    return dict(
+        queue=queue,
+        index=index,
+        observations=pairs,
+        expected=dict(prefix=prefix, final=final, index=deepcopy(index)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("state", "queued", "indexed"),
+    [("absent", 16, None), ("ahead", 16, 17), ("refreshed", 17, 17)],
+)
+def test_retained_observations_report_only_supplied_positions(state, queued, indexed):
+    packet = retention_packet(state)
+    original = deepcopy(packet)
+    assert intake.compare_retained_observations(**packet) is None
+    assert (
+        packet["observations"][0]["registered"] != packet["observations"][0]["latest"]
+    )
+    assert (
+        packet["observations"][-1]["registered"] == packet["observations"][-1]["latest"]
+    )
+    for _ in range(2):
+        assert intake.compare_retained_observations(**packet, preview=True) == dict(
+            queue_through=queued, index_step=indexed
+        )
+        assert packet == original
+
+
+def test_retained_observations_default_ignores_unavailable_inputs():
+    assert (
+        intake.compare_retained_observations(None, None, index=None, expected=None)
+        is None
+    )
+    with pytest.raises(ValueError, match="literal preview"):
+        intake.compare_retained_observations(**retention_packet(), preview=1)
+
+
+@pytest.mark.parametrize("step", range(8, 17))
+@pytest.mark.parametrize("field", ["registered", "latest"])
+def test_retained_observations_check_both_files_at_every_step(step, field):
+    packet = retention_packet()
+    pair = packet["observations"][step - 8]
+    pair[field] = b"other"
+    with pytest.raises(ValueError, match=field):
+        intake.compare_retained_observations(**packet, preview=True)
+    del pair[field]
+    with pytest.raises(ValueError, match=field):
+        intake.compare_retained_observations(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p["queue"].pop(),
+        lambda p: p["queue"].reverse(),
+        lambda p: p["queue"][1].update(step=True),
+        lambda p: p["queue"][16].update(checkpoint=sha(b"other")),
+        lambda p: p["expected"]["prefix"].pop(),
+        lambda p: p["expected"]["prefix"][16].update(step=16.0),
+        lambda p: p["observations"].pop(),
+        lambda p: p["observations"].reverse(),
+        lambda p: p["observations"][0].update(step=9),
+        lambda p: p["observations"][0].update(step=8.0),
+        lambda p: p["observations"][0].update(latest=b"start 8"),
+        lambda p: p["observations"][0].update(registered=b"final 8"),
+        lambda p: p["observations"][0].update(latest="final 8"),
+        lambda p: p["expected"]["final"].pop(),
+        lambda p: p["expected"]["final"].reverse(),
+        lambda p: p["expected"]["prefix"][8].pop("observation"),
+    ],
+)
+def test_retained_observations_reject_changed_prefix_and_order(change):
+    packet = retention_packet()
+    change(packet)
+    with pytest.raises(ValueError):
+        intake.compare_retained_observations(**packet, preview=True)
+
+
+@pytest.mark.parametrize("state", ["ahead", "refreshed"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p.pop("index"),
+        lambda p: p.update(index=None),
+        lambda p: p["index"].update(step=18),
+        lambda p: p["index"].update(step=17.0),
+        lambda p: p["index"].update(checkpoint=sha(b"other")),
+        lambda p: p["index"].update(evidence=sha(b"other")),
+        lambda p: p["index"].pop("prior"),
+    ],
+)
+def test_retained_observations_require_an_independent_index(state, change):
+    packet = retention_packet(state)
+    change(packet["expected"])
+    with pytest.raises(ValueError):
+        intake.compare_retained_observations(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(prior=sha(b"foreign")),
+        dict(step=18),
+        dict(evidence=None),
+        dict(checkpoint="unknown"),
+    ],
+)
+def test_retained_observations_reject_a_consistently_invalid_index(change):
+    packet = retention_packet()
+    for entry in (packet["index"], packet["expected"]["index"]):
+        entry.update(change)
+    with pytest.raises(ValueError, match="index"):
+        intake.compare_retained_observations(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p["queue"].append(p["index"]),
+        lambda p: p["queue"][17].update(evidence=sha(b"other")),
+        lambda p: p["queue"][17].update(step=17.0),
+        lambda p: p.update(index=None),
+    ],
+)
+def test_retained_observations_reject_a_conflicting_refresh(change):
+    packet = retention_packet("refreshed")
+    change(packet)
+    with pytest.raises(ValueError):
+        intake.compare_retained_observations(**packet, preview=True)

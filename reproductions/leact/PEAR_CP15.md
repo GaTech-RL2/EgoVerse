@@ -150,6 +150,16 @@ Use a terminal observation awaiting verification and a separately verified publi
 
 The default returns `None`. The preview returns only `"evidence_consistent"` on a match. It grants no authority and cannot turn an observation or a marker into a publication.
 
+### Comparing registration with the last collection observation
+
+Use `tracking.pear_checkpoint_ingestion.compare_retained_observations(queue, observations, index=index, expected=expected, preview=True)` to check a saved queue around a refresh. The default returns `None`. The example in `retention_packet()` in the checkpoint ingestion tests uses synthetic data.
+
+* Keep the original order of the queue from step 0 through step 16 or 17. Supply the independently authenticated rows through step 16 in `expected["prefix"]`. Each normalized row has an integer `step` and a `checkpoint` digest. Steps 8 through 16 also carry the digest of the `observation` used at registration.
+* For each step from 8 through 16 in order, supply its `step` and the original `registered` and `latest` observation bytes. Registration can precede the end of collection, so the observations can differ. Authenticate the complete observation inventory separately before selecting the latest entry. Supply the independently pinned final digests in the same order in `expected["final"]`. Use lowercase SHA-256 throughout.
+* Supply the candidate `index` and an independently reconstructed `expected["index"]` from verified ingestion evidence. Both contain step 17, its `checkpoint`, its `evidence` digest and the step 16 checkpoint digest in `prior`. If the queue includes step 17, the row must match. Use `None` for both indexes only for confirmed absence. Leave unknown evidence unresolved.
+
+A preview with `queue_through=16` and `index_step=17` describes a visible index before queue refresh. A refreshed queue reports 17 for both. The comparison leaves the queue unchanged. It cannot publish a release, verify current availability or replace the separate release and journal checks.
+
 ### Comparing selected groups with a cohort
 
 A matching count can hide a substituted group. Pass an independently authenticated cohort and the same inputs used by `collection` to `tracking.pear_collection_metrics.cohort_membership(cohort=cohort, preview=True, **inputs)`. The comparison requires every collection group to be complete and the cohort to list each selected group exactly once under the same policy. Group order may differ.

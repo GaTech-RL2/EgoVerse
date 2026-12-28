@@ -440,3 +440,83 @@ def next_case(jobs, tasks, *, attempted, models, held_steps=(), held_tasks=()):
         return None
     _, _, _, step, task, digest, model = min(choices)
     return dict(step=step, task=task, model=model, sha256=digest)
+
+
+def compare_retained_observations(
+    queue, observations, *, index, expected, preview=False
+):
+    """Compare registered and latest observations without advancing a saved queue.
+
+    The caller independently authenticates the ordered prefix, the final digests
+    and any successor index. An index can be visible before the queue refreshes.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+
+    def sequence(rows, size):
+        return isinstance(rows, (list, tuple)) and len(rows) == size
+
+    def numbered(row, step):
+        return (
+            isinstance(row, dict)
+            and type(row.get("step")) is int
+            and row["step"] == step
+        )
+
+    def digest(value):
+        return type(value) is str and re.fullmatch("[0-9a-f]{64}", value)
+
+    need(
+        (sequence(queue, 17) or sequence(queue, 18))
+        and isinstance(expected, dict)
+        and sequence(expected.get("prefix"), 17)
+        and sequence(expected.get("final"), 9)
+        and sequence(observations, 9)
+        and "index" in expected,
+        "incomplete retention evidence",
+    )
+    for step, prior in enumerate(expected["prefix"]):
+        row = queue[step]
+        need(
+            numbered(row, step)
+            and numbered(prior, step)
+            and digest(row.get("checkpoint"))
+            and row == prior,
+            "different registered release or queue order",
+        )
+        if step < 8:
+            continue
+        pair = observations[step - 8]
+        need(numbered(pair, step), "missing or out-of-order observation")
+        for field, pin in (
+            ("registered", row.get("observation")),
+            ("latest", expected["final"][step - 8]),
+        ):
+            body = pair.get(field)
+            need(
+                digest(pin)
+                and type(body) is bytes
+                and body
+                and hashlib.sha256(body).hexdigest() == pin,
+                f"different or missing {field} observation",
+            )
+
+    if index is None:
+        need(expected["index"] is None and len(queue) == 17, "missing successor index")
+    else:
+        need(
+            numbered(index, 17)
+            and numbered(expected["index"], 17)
+            and index == expected["index"]
+            and index.get("prior") == queue[16]["checkpoint"]
+            and digest(index.get("checkpoint"))
+            and digest(index.get("evidence")),
+            "unverified successor index or parent",
+        )
+        if len(queue) == 18:
+            need(
+                numbered(queue[17], 17) and queue[17] == index,
+                "different queued successor",
+            )
+    return dict(queue_through=len(queue) - 1, index_step=None if index is None else 17)
