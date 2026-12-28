@@ -231,6 +231,16 @@ These checks have no allocation, worker, publishing or training entry point. The
 python -m pytest -q tests/unit/test_pear_training_sr.py tests/unit/test_pear_matched_libero.py
 ```
 
+### Comparing an export with a saved file inventory
+
+Use `tracking.pear_matched_libero.compare_export_inventory` with the trusted result of `release` and `preview=True`. The default returns `None`. This is a separate comparison from the CP10–14 exporter check above. See `inventory_packet()` in `tests/unit/test_pear_matched_libero.py` for a synthetic example.
+
+Supply the original UTF-8 JSON bytes for `policy`, `manifest` and the ownership `marker`, plus a second copy of the manifest as `readback` from after the inventory. Independently authenticate the release, the marker digest (`marker_sha256`), the expected geometry (`tensor_count`, `total_elements`, `part_count`) and the completeness of the file listing. Pass the digest and three positive counts in `expected`.
+
+Pass `files` as a list of observations with `name`, `bytes` and Boolean `regular` measured without following links. Use the labels `manifest` and `marker` for those two entries and the original flat part filenames for the rest. The preview recomputes the inference fingerprint and checks FP32 offsets, sizes, ownership and exact inventory membership. It returns only the checkpoint number, file count and total file bytes. Inconsistent or missing evidence raises `ValueError`.
+
+No paths are opened. Equal file sizes cannot establish tensor contents, current availability, permission to evaluate or a score.
+
 ### Matched coverage and grade audit
 
 Use `matched` for observed panels. Give each checkpoint one input. The report rejects a duplicate across `matched` and `evaluations`. Keep private records outside the repository. The synthetic example in `tests/unit/test_pear_matched_evaluation.py` shows how to build a packet.
