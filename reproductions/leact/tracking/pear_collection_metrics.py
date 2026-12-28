@@ -286,3 +286,126 @@ def cohort_membership(
         selected_groups=len(selected),
         cohort_entries=len(entries),
     )
+
+
+def collection_activity(
+    state,
+    observation,
+    *,
+    expected,
+    lineage,
+    step,
+    checkpoint,
+    policy,
+    prior_policy,
+    preview=False,
+):
+    """Compare one fixed-width suite's counters with an authenticated group snapshot.
+
+    Worker totals and durable releases can include draws from unfinished groups.
+    Only collection() supplies graded outcomes and eligibility.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+
+    def count(value):
+        return type(value) is int and value >= 0
+
+    def label(value):
+        return type(value) is str and bool(value.strip())
+
+    row = observation
+    need(
+        isinstance(row, dict)
+        and isinstance(expected, dict)
+        and row.get("read_only") is True
+        and row.get("stopped") is False
+        and count(row.get("training_actions"))
+        and row["training_actions"] == 0
+        and count(row.get("step"))
+        and row["step"] == step
+        and row.get("policy") == policy
+        and all(
+            label(expected.get(k)) and row.get(k) == expected[k]
+            for k in ("suite", "attempt", "owner", "child")
+        )
+        and row["suite"] in TARGETS,
+        "different collection or inactive observation",
+    )
+    suite = row["suite"]
+    workers = row.get("workers")
+    roster = expected.get("workers")
+    need(
+        isinstance(workers, dict)
+        and type(roster) is list
+        and roster
+        and all(map(label, roster))
+        and len(roster) == len(workers)
+        and set(roster) == workers.keys()
+        and all(map(count, workers.values())),
+        "different workers or invalid episode counts",
+    )
+    capacity = expected.get("capacity")
+    limit = expected.get("group_limit")
+    need(
+        count(capacity)
+        and capacity >= 8
+        and count(limit)
+        and limit == capacity // 8
+        and all(
+            count(row.get(k))
+            for k in (
+                "assigned",
+                "running",
+                "verified",
+                "capacity",
+                "occupied",
+                "free",
+                "released_episodes",
+                "release_rejections",
+            )
+        )
+        and row["capacity"] == capacity == row["occupied"] + row["free"],
+        "invalid fixed group limit or slot counts",
+    )
+    totals = collection(
+        state,
+        lineage=lineage,
+        step=step,
+        checkpoint=checkpoint,
+        policy=policy,
+        prior_policy=prior_policy,
+    )["by_suite"][suite]
+    active = 0
+    for uid, group in state["groups"].items():
+        if group["status"] == "inflight":
+            need(
+                label(uid)
+                and uid.startswith(f"{lineage}-policy{step:06d}-")
+                and group.get("lineage_id") == lineage
+                and group.get("policy_snapshot_sha256") == policy
+                and label(group.get("suite"))
+                and group["suite"] in TARGETS
+                and count(group.get("group_size"))
+                and group["group_size"] == 8,
+                "invalid active collection group",
+            )
+            active += int(group["suite"] == suite)
+    need(
+        row["verified"] == totals["closed"]
+        and row["running"] == active <= limit
+        and row["assigned"] == active + totals["closed"],
+        "group counters differ from the collection",
+    )
+    return dict(
+        closed_groups=totals["closed"],
+        active_groups=active,
+        group_limit=limit,
+        native_complete=totals["native_complete"],
+        native_successes=totals["native_successes"],
+        usable=totals["usable"],
+        worker_episodes=sum(workers.values()),
+        released_episodes=row["released_episodes"],
+        release_rejections=row["release_rejections"],
+    )

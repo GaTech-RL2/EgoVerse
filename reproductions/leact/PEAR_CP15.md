@@ -160,6 +160,14 @@ Use `tracking.pear_checkpoint_ingestion.compare_retained_observations(queue, obs
 
 A preview with `queue_through=16` and `index_step=17` describes a visible index before queue refresh. A refreshed queue reports 17 for both. The comparison leaves the queue unchanged. It cannot publish a release, verify current availability or replace the separate release and journal checks.
 
+### Comparing worker activity with completed groups
+
+Use `tracking.pear_collection_metrics.collection_activity(observation=sample, expected=bindings, preview=True, **inputs)` with the same authenticated state and inputs as `collection`. This comparison covers one suite on a fixed route that reserves eight slots per group. Confirm that rule independently. Other routing policies need a separate interpretation. The default returns `None`.
+
+Use opaque identifiers for the suite, attempt, owner, child and each worker generation. Supply the trusted identifiers, worker list, slot capacity and group limit in `bindings`. The limit is the whole number of groups that fit in the capacity. In the saved sample, include the same identifiers, checkpoint step, policy digest and slot counts. Match verified groups to closed groups, running groups to unfinished groups and assigned groups to both combined. Use a read-only observation from the same attempt and time as the state. See `activity_example()` in the snapshot tests.
+
+Keep the worker episode counts, durable releases and rejected releases separate. A worker can finish a draw while its group is still open. Only native grades from closed groups contribute to the success count and denominator. Free slots do not establish group completion or permission to dispatch more work. This preview reports counts only.
+
 ### Comparing selected groups with a cohort
 
 A matching count can hide a substituted group. Pass an independently authenticated cohort and the same inputs used by `collection` to `tracking.pear_collection_metrics.cohort_membership(cohort=cohort, preview=True, **inputs)`. The comparison requires every collection group to be complete and the cohort to list each selected group exactly once under the same policy. Group order may differ.

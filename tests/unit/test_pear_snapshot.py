@@ -1163,3 +1163,127 @@ def test_journal_read_sizes_leave_collection_spec_limit_unchanged():
         else:
             with pytest.raises(ValueError, match="unrelated source spec"):
                 progress.project(**packet)
+
+
+def activity_example():
+    packet = sampled()
+    add(packet, [0, 1] * 4)
+    add(packet, [1] * 8)
+    add(packet, [0] * 8, suite="procedural_reasoning")
+    group = add(packet, [0] * 8)
+    group["status"] = "inflight"
+    del group["episodes"], group["filter"]
+    ids = dict(
+        suite=group["suite"], owner="oak", child="pine", attempt="spring", capacity=24
+    )
+    packet["expected"] = dict(ids, workers=["left", "right"], group_limit=3)
+    packet["observation"] = dict(
+        ids,
+        read_only=True,
+        stopped=False,
+        training_actions=0,
+        step=packet["step"],
+        policy=packet["policy"],
+        workers={"left": 11, "right": 9},
+        released_episodes=19,
+        release_rejections=2,
+        verified=2,
+        assigned=3,
+        running=1,
+        occupied=5,
+        free=19,
+    )
+    return packet
+
+
+def test_collection_activity_keeps_partial_draws_out_of_graded_totals():
+    packet = activity_example()
+    before = deepcopy(packet)
+    assert metrics.collection_activity(**packet) is None
+    with pytest.raises(ValueError):
+        metrics.collection_activity(**packet, preview=1)
+    result = metrics.collection_activity(**packet, preview=True)
+    assert result == dict(
+        closed_groups=2,
+        active_groups=1,
+        group_limit=3,
+        native_complete=16,
+        native_successes=12,
+        usable=1,
+        worker_episodes=20,
+        released_episodes=19,
+        release_rejections=2,
+    )
+    assert packet == before
+    # A free slot cannot turn a partial group into another complete group.
+    packet["observation"].update(
+        released_episodes=20, release_rejections=3, occupied=4, free=20
+    )
+    assert metrics.collection_activity(**packet, preview=True) == dict(
+        result, released_episodes=20, release_rejections=3
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("owner", "stale"),
+        ("child", "stale"),
+        ("attempt", "other"),
+        ("read_only", 1),
+        ("training_actions", False),
+        ("training_actions", 1),
+        ("stopped", True),
+        ("policy", digest("earlier")),
+        ("step", 13),
+        ("suite", "procedural_reasoning"),
+        ("workers", {"left": 11, "other": 9}),
+        ("workers", {"left": True, "right": 9}),
+        ("occupied", -1),
+        ("free", 20),
+        ("capacity", 25),
+        ("verified", 1),
+        ("assigned", 2),
+        ("running", 0),
+        ("running", True),
+        ("release_rejections", -1),
+        ("released_episodes", 19.0),
+    ],
+)
+def test_collection_activity_rejects_changed_observation(field, value):
+    packet = activity_example()
+    packet["observation"][field] = value
+    with pytest.raises(ValueError):
+        metrics.collection_activity(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("group_uid", "other"),
+        ("lineage_id", "other"),
+        ("group_size", 8.0),
+        ("group_size", 4),
+        ("policy_snapshot_sha256", digest("stale")),
+        ("suite", "unbound"),
+    ],
+)
+def test_collection_activity_checks_unfinished_groups(field, value):
+    packet = activity_example()
+    groups = packet["state"]["groups"]
+    groups[next(reversed(groups))][field] = value
+    with pytest.raises(ValueError):
+        metrics.collection_activity(**packet, preview=True)
+
+
+def test_collection_activity_checks_capacity_even_when_some_slots_are_free():
+    packet = activity_example()
+    for _ in range(3):
+        group = add(packet, [0] * 8)
+        group["status"] = "inflight"
+    packet["observation"].update(running=4, assigned=6)
+    with pytest.raises(ValueError, match="group counters"):
+        metrics.collection_activity(**packet, preview=True)
+    packet["expected"]["group_limit"] = 4
+    with pytest.raises(ValueError, match="group limit"):
+        metrics.collection_activity(**packet, preview=True)
