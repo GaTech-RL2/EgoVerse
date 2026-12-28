@@ -273,8 +273,8 @@ def compare_status(before, after, *, ledger, expected_journal, preview=False):
     return report
 
 
-def service_window(*, ledger, expires_at, preview=False):
-    """Check a saved step 16 observation against an independent expiration time.
+def service_window(*, ledger, expires_at, step=16, preview=False):
+    """Check a saved step 16 or 17 observation against an independent expiration time.
 
     The caller authenticates the ledger inputs and the two clock readings.
     A match returns aggregate progress and cannot authorize serving.
@@ -283,11 +283,12 @@ def service_window(*, ledger, expires_at, preview=False):
     if not preview:
         return None
 
+    need(type(step) is int and step in (16, 17), "expected service step 16 or 17")
     row = ledger["row"]
     update = row["successor_update"]
     need(
         type(update["phase"]) is str and update["phase"] in PHASES[1:-1],
-        "outside the step 16 service window",
+        f"outside the step {step} service window",
     )
     acks = update["ack_sha256s"]
     need(
@@ -303,9 +304,9 @@ def service_window(*, ledger, expires_at, preview=False):
         "future observation or expired window",
     )
     need(
-        report["step"] == 16
+        report["step"] == step
         and 13 <= report["batches"] <= 16
         and row["journal"]["stages"]["serving"]["status"] == "waiting",
-        "outside the step 16 service window",
+        f"outside the step {step} service window",
     )
     return report

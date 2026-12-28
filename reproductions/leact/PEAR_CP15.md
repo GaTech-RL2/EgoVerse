@@ -113,7 +113,9 @@ The default returns `None`. A preview checks both observations against the valid
 
 Use `pear_update_progress.service_window(ledger=packet, expires_at=cutoff, preview=True)` with the same authenticated ledger inputs as `project`. Supply `now` and the independent cutoff in Unix seconds. The observation must be between zero and 180 seconds old, inclusive. Even a fresh observation fails if `now` equals or exceeds the cutoff.
 
-This comparison checks step 16 while serving is still waiting. Aggregation requires 13 to 16 distinct batch acknowledgements. Later phases through checkpoint creation require all 16. The `window_ledger` fixture in the snapshot tests shows a synthetic example.
+The default target is step 16. For a step 17 observation, pass `step=17` to `service_window`. Choose the expected step independently of the ledger. The ledger must name that step and the journal must identify its immediate predecessor. See `window_ledger(step=17)` in the snapshot tests for a synthetic example.
+
+Serving must still be waiting. Aggregation requires 13 to 16 distinct batch acknowledgements. Later phases through checkpoint creation require all 16.
 
 The default returns `None`. A successful preview returns the ordinary aggregate progress report. The check reads no clock or worker state and gives no authority to start serving.
 

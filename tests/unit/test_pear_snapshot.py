@@ -804,24 +804,25 @@ def test_compare_status_requires_literal_phase_names():
         progress.compare_status(**packet, preview=True)
 
 
-def window_ledger(phase=1, batches=13):
+def window_ledger(phase=1, batches=13, *, step=16):
     packet = ledger(phase)
     row, parent, bindings = packet["row"], packet["parent"], packet["bindings"]
+    prior = step - 1
     context = dict(
-        incoming_step=15,
-        checkpoint_reference=ref("checkpoint15"),
-        policy_reference=ref("policy15"),
+        incoming_step=prior,
+        checkpoint_reference=ref(f"checkpoint{prior}"),
+        policy_reference=ref(f"policy{prior}"),
     )
-    parent.update(history=[14, 15])
+    parent.update(history=[prior - 1, prior])
     parent["parent"].update(current_update_id="next-update", context=context)
     bindings.update(UID="next-update", EXPECTED_PARENT=deepcopy(parent["parent"]))
-    packet.update(step=16, now=1200)
+    packet.update(step=step, now=1200)
     row.update(
         observed_unix=1100, history=progress.sha(progress.enc(parent["history"]))
     )
     row["journal"]["context"] = deepcopy(context)
     row["successor_update"].update(
-        step=16,
+        step=step,
         update_id=bindings["UID"],
         effect_id=progress.sha(
             progress.enc(dict(update_id=bindings["UID"], stage="gradient"))
@@ -839,17 +840,22 @@ def test_service_window_is_opt_in():
 
 
 @pytest.mark.parametrize("phase", range(8))
-@pytest.mark.parametrize("batches", [0, 11, 12, 13, 14, 15, 16, 17])
-def test_service_window_phase_order_and_batch_bounds(phase, batches):
-    packet = window_ledger(phase, batches)
+@pytest.mark.parametrize("batches", [0, 1, 11, 12, 13, 14, 15, 16, 17, 32])
+@pytest.mark.parametrize("step", [16, 17])
+def test_service_window_phase_order_and_batch_bounds(phase, batches, step):
+    packet = window_ledger(phase, batches, step=step)
     original = deepcopy(packet)
     if (phase == 1 and 13 <= batches <= 16) or (2 <= phase <= 6 and batches == 16):
-        report = progress.service_window(ledger=packet, expires_at=1300, preview=True)
+        report = progress.service_window(
+            ledger=packet, step=step, expires_at=1300, preview=True
+        )
         assert report == progress.project(**packet)
         assert report["backwards"] == 32 * batches
     else:
         with pytest.raises(ValueError, match="progress counts|service window"):
-            progress.service_window(ledger=packet, expires_at=1300, preview=True)
+            progress.service_window(
+                ledger=packet, step=step, expires_at=1300, preview=True
+            )
     assert packet == original
 
 
@@ -868,14 +874,21 @@ def test_service_window_phase_order_and_batch_bounds(phase, batches):
         (0, float("nan"), False),
     ],
 )
-def test_service_window_freshness_and_expiration_are_independent(age, cutoff, valid):
-    packet = window_ledger()
+@pytest.mark.parametrize("step", [16, 17])
+def test_service_window_freshness_and_expiration_are_independent(
+    age, cutoff, valid, step
+):
+    packet = window_ledger(step=step)
     packet["row"]["observed_unix"] = packet["now"] - age
     if valid:
-        assert progress.service_window(ledger=packet, expires_at=cutoff, preview=True)
+        assert progress.service_window(
+            ledger=packet, step=step, expires_at=cutoff, preview=True
+        )
     else:
         with pytest.raises(ValueError, match="attempt or ledger|expired window"):
-            progress.service_window(ledger=packet, expires_at=cutoff, preview=True)
+            progress.service_window(
+                ledger=packet, step=step, expires_at=cutoff, preview=True
+            )
 
 
 @pytest.mark.parametrize(
@@ -897,45 +910,74 @@ def test_service_window_freshness_and_expiration_are_independent(age, cutoff, va
         "step",
     ],
 )
-def test_service_window_binds_the_original_attempt(field):
-    packet = window_ledger()
+@pytest.mark.parametrize("step", [16, 17])
+def test_service_window_binds_the_original_attempt(field, step):
+    packet = window_ledger(step=step)
     packet["row"]["successor_update"][field] = "other"
     with pytest.raises(ValueError, match="attempt or ledger"):
-        progress.service_window(ledger=packet, expires_at=1300, preview=True)
+        progress.service_window(ledger=packet, step=step, expires_at=1300, preview=True)
 
 
 @pytest.mark.parametrize(
     "change",
     [
         lambda row: row.update(errors=["error"]),
+        lambda row: row["journal"]["context"].update(incoming_step=14),
+        lambda row: row["successor_update"].update(phase="checkpoint"),
         lambda row: row.update(read_only=False),
         lambda row: row["journal"]["stages"]["serving"].update(status="running"),
         lambda row: row["successor_update"].update(batch_acks=14),
         lambda row: row["successor_update"]["ack_sha256s"].pop(),
     ],
 )
-def test_service_window_rejects_inconsistent_evidence(change):
-    packet = window_ledger()
+@pytest.mark.parametrize("step", [16, 17])
+def test_service_window_rejects_inconsistent_evidence(change, step):
+    packet = window_ledger(step=step)
     change(packet["row"])
     with pytest.raises(ValueError, match="attempt|service window|progress counts"):
-        progress.service_window(ledger=packet, expires_at=1300, preview=True)
+        progress.service_window(ledger=packet, step=step, expires_at=1300, preview=True)
 
 
-@pytest.mark.parametrize("bad", [{}, digest("1"), "z" * 64])
-def test_service_window_rejects_invalid_batch_acknowledgements(bad):
-    packet = window_ledger()
+@pytest.mark.parametrize("bad", [{}, digest("1"), "z" * 64, "short"])
+@pytest.mark.parametrize("step", [16, 17])
+def test_service_window_rejects_invalid_batch_acknowledgements(bad, step):
+    packet = window_ledger(step=step)
     packet["row"]["successor_update"]["ack_sha256s"][0] = bad
     with pytest.raises(ValueError, match="progress counts|acknowledgements"):
-        progress.service_window(ledger=packet, expires_at=1300, preview=True)
+        progress.service_window(ledger=packet, step=step, expires_at=1300, preview=True)
 
 
-def test_service_window_preserves_prior_acknowledgements():
-    packet = window_ledger(batches=15)
-    packet["previous"] = window_ledger(batches=13)["row"]
-    assert progress.service_window(ledger=packet, expires_at=1300, preview=True)
+@pytest.mark.parametrize("step", [16, 17])
+def test_service_window_preserves_prior_acknowledgements(step):
+    packet = window_ledger(batches=15, step=step)
+    packet["previous"] = window_ledger(batches=13, step=step)["row"]
+    assert progress.service_window(
+        ledger=packet, step=step, expires_at=1300, preview=True
+    )
     packet["previous"]["successor_update"]["ack_sha256s"][0] = digest("replaced")
     with pytest.raises(ValueError, match="regressed"):
+        progress.service_window(ledger=packet, step=step, expires_at=1300, preview=True)
+
+
+def test_service_window_requires_the_selected_step():
+    base = window_ledger()
+    assert progress.service_window(
+        ledger=base, expires_at=1300, preview=True
+    ) == progress.project(**base)
+    packet = window_ledger(step=17)
+    assert progress.project(**packet)["step"] == 17
+    with pytest.raises(ValueError, match="step 16 service window"):
         progress.service_window(ledger=packet, expires_at=1300, preview=True)
+    with pytest.raises(ValueError, match="step 17 service window"):
+        progress.service_window(ledger=base, step=17, expires_at=1300, preview=True)
+
+
+@pytest.mark.parametrize("step", [15, 18, 16.0, 17.0, True, "17", None])
+def test_service_window_rejects_invalid_steps(step):
+    with pytest.raises(ValueError, match="expected service step"):
+        progress.service_window(
+            ledger=window_ledger(), step=step, expires_at=1300, preview=True
+        )
 
 
 def test_service_window_rejects_an_otherwise_valid_step_15():
