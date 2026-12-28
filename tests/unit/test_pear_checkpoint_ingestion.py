@@ -16,7 +16,10 @@ def sha(raw):
 
 
 def record(name, doc):
-    raw = json.dumps(doc, sort_keys=True).encode()
+    return raw_record(name, json.dumps(doc, sort_keys=True).encode())
+
+
+def raw_record(name, raw):
     return dict(
         reference=dict(sha256=sha(raw), bytes=len(raw), uri=f"records/{name}.json"),
         gzip=base64.b64encode(gzip.compress(raw)).decode(),
@@ -38,7 +41,7 @@ def test_bounded_capture():
             intake.decode(state)
 
 
-def chain():
+def chain(step=14):
     records = {}
 
     def seal(name, doc):
@@ -46,14 +49,14 @@ def chain():
         return records[name]["reference"]
 
     prior = dict(
-        step=13,
+        step=step - 1,
         policy_sha256=sha(b"prior"),
         weights=dict(sha256=sha(b"old"), bytes=1),
-        checkpoint=dict(sha256=sha(b"checkpoint13")),
+        checkpoint=dict(sha256=sha(f"checkpoint{step - 1}".encode())),
     )
     parent = dict(
         lineage_id="run",
-        incoming_step=13,
+        incoming_step=step - 1,
         checkpoint_reference=prior["checkpoint"],
         policy_reference=dict(sha256=prior["policy_sha256"]),
     )
@@ -62,7 +65,7 @@ def chain():
         dict(
             qualification_only=False,
             optimizer_calls=1,
-            logical_step=14,
+            logical_step=step,
             incoming_checkpoint_reference=prior["weights"],
             unmerged_checkpoint_reference=dict(sha256=sha(b"weights"), bytes=8),
         ),
@@ -80,7 +83,7 @@ def chain():
             **common,
             model="test",
             model_revision="fixture",
-            logical_step=14,
+            logical_step=step,
             previous_policy_reference=parent["policy_reference"],
             lineage_id="run",
         ),
@@ -89,7 +92,7 @@ def chain():
         "ACK",
         dict(
             **common,
-            adapter_step=14,
+            adapter_step=step,
             policy_reference=policy,
             previous_policy_snapshot_sha256=prior["policy_sha256"],
             policy_snapshot_sha256=policy["sha256"],
@@ -97,7 +100,7 @@ def chain():
     )
     context = dict(
         lineage_id="run",
-        incoming_step=14,
+        incoming_step=step,
         checkpoint_reference=cp,
         policy_reference=policy,
     )
@@ -106,7 +109,7 @@ def chain():
         passed=True,
         context=parent,
         checkpoint_reference=cp,
-        logical_step=14,
+        logical_step=step,
         optimizer_calls=1,
         complete_unmerged_checkpoint_verified=True,
     )
@@ -126,8 +129,8 @@ def chain():
         "durable",
         dict(
             previous_update_id="update",
-            actual_Adam=14,
-            completed_updates=7,
+            actual_Adam=step,
+            completed_updates=step - 7,
             context=context,
             checkpoint_reference=cp,
             serving_policy_reference=policy,
@@ -143,7 +146,7 @@ def chain():
         readback=dict(read_only=True, errors=[], journal=journal),
     )
     return dict(
-        step=14,
+        step=step,
         prev=deepcopy(prior),
         records=records,
         obs=deepcopy(obs),
@@ -152,6 +155,59 @@ def chain():
         revision="fixture",
         checkpoint_sha256=cp["sha256"],
     )
+
+
+@pytest.mark.parametrize(
+    "step, count", [(8, 1), (16, 9), (17, 10), (18, 11), (107, 100)]
+)
+def test_release_accepts_exact_update_count(step, count):
+    packet = chain(step)
+    durable = packet["records"]["durable"]
+    assert intake.decode(durable)["completed_updates"] == count
+    assert intake.release(**packet)["durable"] == durable["reference"]
+
+
+@pytest.mark.parametrize(
+    "step, value",
+    [
+        (8, True),
+        (8, 10),
+        (17, 1),
+        (17, 10.0),
+        (17, "10"),
+        (17, 11),
+        (17, 100),
+        (17, None),
+    ],
+)
+def test_release_rejects_inexact_update_count(step, value):
+    packet = chain(step)
+    records = packet["records"]
+    durable = intake.decode(records["durable"])
+    records["durable"] = record("durable", dict(durable, completed_updates=value))
+    with pytest.raises(ValueError, match="completed update count"):
+        intake.release(**packet)
+
+
+def test_release_requires_its_own_update_count():
+    packet = chain(17)
+    records = packet["records"]
+    durable = intake.decode(records["durable"])
+    durable["other"] = {"completed_updates": durable.pop("completed_updates")}
+    records["durable"] = record("durable", durable)
+    with pytest.raises(ValueError, match="completed update count"):
+        intake.release(**packet)
+
+
+@pytest.mark.parametrize("first", [1, 10])
+def test_release_rejects_hidden_update_count(first):
+    packet = chain(17)
+    records = packet["records"]
+    raw = gzip.decompress(base64.b64decode(records["durable"]["gzip"]))
+    prefix = b'{"completed_updates": %d, ' % first
+    records["durable"] = raw_record("durable", prefix + raw[1:])
+    with pytest.raises(ValueError, match="duplicate completed update count"):
+        intake.release(**packet)
 
 
 @pytest.mark.parametrize(

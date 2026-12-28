@@ -139,7 +139,7 @@ Open `snapshot.html#cp7-heldout` for the separate held-out report. Its tables co
 
 * `collected_state` decodes a pinned, size-limited capture. `check_reservations` checks the fixed split against the caller's trusted catalogue and inherited sampler history. All 300 reserved resets and their scene aliases remain excluded, including the three earlier dispatches outside the evaluation.
 * `publication_counts` verifies the collection owner, freshness and exact selection witness. File counts measure publication activity. `published` checks the completed 56 plus 8 cohort against the original receipt and rejects reuse of the prior cohort.
-* `release` checks the commit, serving record, ACK, policy, checkpoint and durable observation against the journal and previous checkpoint. Its return value retains private references for chaining. Keep it outside the report.
+* `release` checks the commit, serving record, ACK, policy, checkpoint and durable observation against the journal and previous checkpoint. Its return value retains private references for chaining. Keep it outside the report. The durable record must contain exactly one `completed_updates` field. Its value must be an integer equal to the release step minus seven, such as `10` at step 17 or `11` at step 18. Booleans, floats and numeric strings fail this check.
 * `next_case` selects one unissued DeepSWE case from a supplied checkpoint queue, model availability, ordered task roster, attempt ledger and holds. It blocks on running or unresolved work. It does not dispatch or modify the queue.
 
 ### Comparing a recovered observation with a publication

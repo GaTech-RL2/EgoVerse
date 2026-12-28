@@ -15,6 +15,10 @@ from .pear_fixed_evaluation import split_roster
 
 def decode(record):
     """Read bounded, digest-checked JSON directly from an inline gzip receipt."""
+    return json.loads(_record_bytes(record))
+
+
+def _record_bytes(record):
     ref = record["reference"]
     size = ref["bytes"]
     need(
@@ -30,7 +34,7 @@ def decode(record):
         len(raw) == size and hashlib.sha256(raw).hexdigest() == ref["sha256"],
         "artifact digest mismatch",
     )
-    return json.loads(raw)
+    return raw
 
 
 def collected_state(raw, *, sha256, step):
@@ -274,6 +278,16 @@ def slim(r):
     return {k: r[k] for k in ("sha256", "uri", "bytes")}
 
 
+def _durable_fields(pairs):
+    # The default JSON decoder would let a later count hide an earlier one.
+    fields = {}
+    for name, value in pairs:
+        if name == "completed_updates":
+            need(name not in fields, "duplicate completed update count")
+        fields[name] = value
+    return fields
+
+
 def release(step, prev, records, obs, *, lineage, model, revision, checkpoint_sha256):
     """Reconcile six sealed records against one journal update and its predecessor.
 
@@ -291,9 +305,19 @@ def release(step, prev, records, obs, *, lineage, model, revision, checkpoint_sh
     }
 
     def get(k):
+        if k == "durable":
+            return json.loads(
+                _record_bytes(records[k]), object_pairs_hook=_durable_fields
+            )
         return decode(records[k])
 
     commit, serve, ack, policy, cp, durable = map(get, refs)
+    need(
+        isinstance(durable, dict)
+        and type(durable.get("completed_updates")) is int
+        and durable["completed_updates"] == step - 7,
+        "wrong completed update count",
+    )
     journal = obs["readback"]["journal"]
     ctx = journal["context"]
     ref = refs["checkpoint"]
@@ -341,7 +365,6 @@ def release(step, prev, records, obs, *, lineage, model, revision, checkpoint_sh
         == ack["adapter_step"]
         == cp["logical_step"]
         == step
-        and durable["completed_updates"] == step - 7
         and durable["context"] == ctx,
         "update not completed",
     )
