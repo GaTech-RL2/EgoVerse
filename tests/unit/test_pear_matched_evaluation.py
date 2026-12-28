@@ -1304,3 +1304,105 @@ def test_evaluation_lineage_rechecks_policy_size_even_when_reports_agree():
         packet["expected"][name] = dict(bytes=len(raw), sha256=digest(raw))
     with pytest.raises(ValueError, match="policy parent"):
         audit.compare_evaluation_lineage(**packet, preview=True)
+
+
+def incomplete_summary(monkeypatch, step, *, exhausted=True, defect=None):
+    make = single_panel if step in (15, 16) else evidence
+    split, panel = make(monkeypatch, "stopped", step=step)
+    records = panel["records"]
+    host = json.loads(records["status"])
+    observer = json.loads(records["observer"])
+    state = observer["rows"][str(step)]
+    row = host["progress"]
+    if exhausted:
+        # All resets were observed. One produced no native grade.
+        members = json.loads(split)["members"]
+        planned = Counter(item["task"] for item in members)
+        for task, counts in row["tasks"].items():
+            counts["graded"] = planned[task]
+        missing = row["errors"][0][0]
+        task = next(item["task"] for item in members if item["config_id"] == missing)
+        row["tasks"][task]["graded"] -= 1
+        row.update(observed=297, graded=296, generated_tokens=592, stop=False)
+    if defect == "active case":
+        row["current"] = ["4"]
+    payload = encoded(row) + b"\n"
+    link = dict(bytes=len(payload), sha256=digest(payload))
+    host.update(
+        summary=row, progress=None, active=dict(phase="incomplete", summary=link)
+    )
+    state.update(graded=row["graded"], phase="incomplete", check="interrupted")
+    if defect == "host phase":
+        host["active"]["phase"] = "running"
+    elif defect == "observer phase":
+        state["phase"] = "heldout_only"
+    elif defect == "check":
+        state["check"] = None
+    elif defect == "digest":
+        link["sha256"] = digest(payload[:-1])
+    elif defect == "size":
+        link["bytes"] -= 1
+    elif defect == "float":
+        link["bytes"] = float(link["bytes"])
+    elif defect == "missing":
+        del link["bytes"]
+
+    def save(key, value):
+        raw = encoded(value)
+        records[key] = raw.decode()
+        return dict(bytes=len(raw), sha256=digest(raw))
+
+    state["evidence"] = save("status", host)
+    panel["expected"]["observer"] = save("observer", observer)
+    return split, panel
+
+
+@pytest.mark.parametrize("step", [10, 15, 16])
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_incomplete_summary_stops_coverage_without_scoring(
+    monkeypatch, step, exhausted
+):
+    split, panel = incomplete_summary(monkeypatch, step, exhausted=exhausted)
+    original = encoded(panel)
+    coverage, score = audit.matched_evaluation(split, **panel)
+    assert coverage["state"] == "stopped"
+    assert coverage["graded"] == (296 if exhausted else 2)
+    assert coverage["ungraded"] == 1 and not coverage["score_verified"]
+    assert score is None and encoded(panel) == original
+    report = dashboard.snapshot(split_bytes=split, matched=[panel])
+    assert report["matched"] == [coverage]
+    assert not report["evaluations"] and not report["trends"]
+    assert "successes" not in json.dumps(report)
+    assert "heldout-task.csv" not in dashboard.render(report)
+
+
+@pytest.mark.parametrize("step", [10, 16])
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "host phase",
+        "observer phase",
+        "check",
+        "active case",
+        "digest",
+        "size",
+        "float",
+        "missing",
+    ],
+)
+def test_incomplete_summary_rejects_conflicting_bound_records(
+    monkeypatch, step, defect
+):
+    split, panel = incomplete_summary(
+        monkeypatch, step, exhausted=defect != "active case", defect=defect
+    )
+    with pytest.raises(ValueError):
+        audit.matched_evaluation(split, **panel)
+    _, valid = evidence(monkeypatch, step=12)
+    report = dashboard.snapshot(split_bytes=split, matched=[panel, valid])
+    assert {r["checkpoint"]: r["state"] for r in report["matched"]} == {
+        step: "unverified",
+        12: "verified",
+    }
+    assert [r["checkpoint"] for r in report["evaluations"]] == [12]
+    assert [r["checkpoint"] for r in report["trends"]] == [12]

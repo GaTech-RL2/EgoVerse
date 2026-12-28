@@ -256,6 +256,8 @@ The report displays graded and ungraded coverage while a panel runs. At 297 grad
 
 A failed optional receipt appears as unverified. It cannot add a score to trends, task comparisons or CSV downloads. Other valid panels remain visible. For strict validation of one panel, call `tracking.pear_matched_evaluation.matched_evaluation(split_bytes, **panel)` directly. The function returns coverage and an optional scored result, and raises `ValueError` for inconsistent evidence.
 
+An incomplete final summary can cover all 297 resets while leaving a case ungraded. The report shows **stopped** even without a stop reason when both the observer and host report the incomplete phase, the observer records an interruption and no reset remains active. The host’s summary reference must match the byte count and SHA-256 digest of the compact, sorted JSON summary with one trailing newline. Inconsistent evidence leaves that panel unverified. Neither outcome supplies a score. A progress record alone cannot establish this terminal state.
+
 ### Comparing evaluation plans before the first reset
 
 Use `tracking.pear_matched_evaluation.compare_startup_plans(original, proposed, status, preview=True)` for two independently authenticated plans and the stopped attempt’s status. Supply normalized records as in `startup_plans()` in `test_pear_matched_evaluation.py`. Use opaque IDs for the original review, the two manifests and the evaluation bindings. Express deadlines as numbers on the same clock.

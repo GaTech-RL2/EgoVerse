@@ -357,6 +357,24 @@ def _evaluate(split_bytes, *, released, expected, records, now):
     )
     if not counts["complete"]:
         need(not state["complete"], "premature completion")
+        if host["summary"] is not None:
+            # A final summary can exhaust the roster with an ungraded case
+            # even when the evaluator never set an explicit stop reason.
+            active = host["active"]
+            ref = active["summary"]
+            payload = _canonical(row) + b"\n"
+            need(
+                state["phase"] == "incomplete"
+                and active["phase"] == "incomplete"
+                and state["check"] == "interrupted"
+                and not row["current"]
+                and type(ref["bytes"]) is int
+                and ref["bytes"] == len(payload)
+                and ref["sha256"] == _digest(payload),
+                "unverified incomplete evaluation summary",
+            )
+            coverage["state"] = "stopped"
+            return coverage, None
         coverage["state"] = progress_state("running", halted=row["stop"])
         return coverage, None
     if not state["complete"] or state["check"] is not None:
