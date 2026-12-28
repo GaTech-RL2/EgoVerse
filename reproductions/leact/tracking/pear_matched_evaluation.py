@@ -156,6 +156,101 @@ def _terminal(records, expected, members, state, plan, host):
     _verify_grades(_unpack(audit), members, state, summary)
 
 
+def _single_release(released, records, pins):
+    """Bind one normalized evaluation row to a previously verified release."""
+    step = released["step"]
+    lineage = _checked(records["lineage"], pins["lineage"])
+    need(
+        step in (15, 16)
+        and type(pins["lineage_id"]) is str
+        and pins["lineage_id"].strip()
+        and lineage["lineage_id"] == pins["lineage_id"]
+        and lineage["split"] == fixed.SPLIT
+        and isinstance(lineage["steps"], dict)
+        and set(lineage["steps"]) == {str(step)},
+        "different single-checkpoint lineage",
+    )
+    entry = lineage["steps"][str(step)]
+    refs = {
+        "checkpoint_reference": released["checkpoint"],
+        "policy_reference": pins["policy_reference"],
+        "durable_reference": released["durable"],
+        "serving_ACK_reference": released["ack"],
+    }
+    need(
+        type(entry["step"]) is int
+        and entry["step"] == step
+        and all(
+            re.fullmatch("[0-9a-f]{64}", ref["sha256"])
+            and type(ref["bytes"]) is int
+            and ref["bytes"] > 0
+            for ref in refs.values()
+        )
+        and refs["policy_reference"]["sha256"] == released["policy_sha256"]
+        and _canonical(entry["release"]) == _canonical(refs),
+        "single-checkpoint release mismatch",
+    )
+
+
+def _single_activation(records, pins, plan, intent, activation, state):
+    reply = _checked(records["reply"], activation["reply"])
+    need(
+        reply["operation"] == "arm"
+        and reply["passed"] is True
+        and _canonical(reply["identity"])
+        == _canonical(plan["owner"]["identity"])
+        == _canonical(plan["host"])
+        and plan["host"]
+        and reply["review"] == state["review"]
+        and _stamp(intent["issued"])
+        <= _stamp(reply["observed"])
+        <= _stamp(state["observed"]),
+        "unconfirmed activation",
+    )
+    if state["step"] == 15:
+        original = _checked(records["predecessor"], pins["predecessor"])
+        need(
+            plan["predecessor"]
+            == intent["predecessor"]
+            == pins["predecessor"]["sha256"]
+            and all(
+                _canonical(plan[key]) == _canonical(original[key])
+                for key in ("host", "workflow", "step", "split", "result", "deadline")
+            )
+            and type(plan["previous_resets"]) is int
+            and plan["previous_resets"] == 0
+            and type(plan["optimizer_calls"]) is int
+            and plan["optimizer_calls"] == 0
+            and plan["automatic_retry"] is False
+            and state["phase"] == "incomplete"
+            and state["check"] == "interrupted"
+            and state["complete"] is False,
+            "unverified interrupted recovery",
+        )
+
+
+def _single_observer(observer, schema, state, host, now):
+    need(
+        type(schema) is str
+        and schema.strip()
+        and observer["schema"] == schema
+        and set(observer["rows"]) == {str(state["step"])}
+        and observer["automatic_retry"] is False
+        and type(observer["stopped"]) is bool
+        and _stamp(state["observed"]) - 5
+        <= _stamp(observer["observed"])
+        <= _stamp(now) + 5
+        and state["phase"] in ("heldout_only", "complete", "incomplete")
+        and state["phase"] == host["active"]["phase"]
+        and state["packed"] is True
+        and type(state["qualified"]) is int
+        and state["qualified"] == 4
+        and type(host["device_count"]) is int
+        and host["device_count"] == 8,
+        "inconsistent single-checkpoint observation",
+    )
+
+
 def _evaluate(split_bytes, *, released, expected, records, now):
     """Return coverage and, only after a terminal audit, a fixed evaluation.
 
@@ -174,7 +269,7 @@ def _evaluate(split_bytes, *, released, expected, records, now):
     )
     plan = _checked(records["plan"], expected["plan"])
     intent = _checked(records["intent"], expected["intent"])
-    _checked(records["activation"], expected["activation"])
+    activation = _checked(records["activation"], expected["activation"])
     observer = _checked(records["observer"], expected["observer"])
     state = observer["rows"][str(step)]
     review = expected["plan"]["sha256"]
@@ -211,7 +306,25 @@ def _evaluate(split_bytes, *, released, expected, records, now):
         and seen <= _stamp(now) + 5,
         "different owner or invalid observation window",
     )
+    single = "single" in expected
+    if single:
+        pins = expected["single"]
+        _single_release(released, records, pins)
+        _single_activation(records, pins, plan, intent, activation, state)
+        _single_observer(observer, pins["schema"], state, host, now)
+
     stopped = bool(host["fault"] or host["keeper"]["error"])
+
+    def progress_state(default, *, halted=False):
+        if stopped or halted:
+            return "stopped"
+        if single and state["phase"] == "incomplete":
+            return "interrupted" if state["check"] == "interrupted" else "incomplete"
+        # A stopped observer cannot establish whether the evaluator also stopped.
+        if single and observer["stopped"]:
+            return "observation stopped"
+        return default
+
     coverage = dict(
         checkpoint=step,
         planned=fixed.TOTAL,
@@ -219,8 +332,10 @@ def _evaluate(split_bytes, *, released, expected, records, now):
         graded=None,
         ungraded=None,
         score_verified=False,
-        state="stopped" if stopped else "waiting",
+        state=progress_state("waiting"),
     )
+    if single:
+        coverage["observer_stopped"] = observer["stopped"]
     row = host["summary"] if host["summary"] is not None else host["progress"]
     if row is None:
         need(not state["complete"], "missing terminal summary")
@@ -242,10 +357,10 @@ def _evaluate(split_bytes, *, released, expected, records, now):
     )
     if not counts["complete"]:
         need(not state["complete"], "premature completion")
-        coverage["state"] = "stopped" if stopped or row["stop"] else "running"
+        coverage["state"] = progress_state("running", halted=row["stop"])
         return coverage, None
     if not state["complete"] or state["check"] is not None:
-        coverage["state"] = "stopped" if stopped or row["stop"] else "awaiting audit"
+        coverage["state"] = progress_state("awaiting audit", halted=row["stop"])
         return coverage, None
     _terminal(records, expected, members, state, plan, host)
     coverage.update(state="verified", score_verified=True)

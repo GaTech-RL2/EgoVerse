@@ -536,3 +536,280 @@ def test_startup_plans_reject_conflicting_or_absent_status(field, value):
     del status[field]
     with pytest.raises(ValueError, match=error):
         audit.compare_startup_plans(original, proposed, status, preview=True)
+
+
+def single_panel(
+    monkeypatch, phase="running", *, step=16, stopped=False, edit=None, fault=None
+):
+    """Build normalized records in dependency order, including any edited links."""
+    split, panel = evidence(monkeypatch, phase, step=step, fault=fault)
+    released, records, expected = (
+        panel[k] for k in ("released", "records", "expected")
+    )
+
+    def seal(key, value):
+        if edit and key == edit[0]:
+            edit[1](value)
+        raw = encoded(value)
+        records[key] = raw.decode()
+        return dict(sha256=digest(raw), bytes=len(raw))
+
+    def ref(label):
+        raw = f"{label}-{step}".encode()
+        return dict(sha256=digest(raw), bytes=len(raw))
+
+    released.update(checkpoint=ref("model"), durable=ref("event"), ack=ref("ack"))
+    pins = dict(
+        lineage_id="sample-run", policy_reference=ref("policy"), schema="sample.v1"
+    )
+    expected["single"] = pins
+    refs = dict(
+        checkpoint_reference=released["checkpoint"].copy(),
+        durable_reference=released["durable"].copy(),
+        serving_ACK_reference=released["ack"].copy(),
+        policy_reference=pins["policy_reference"].copy(),
+    )
+    pins["lineage"] = seal(
+        "lineage",
+        dict(
+            lineage_id=pins["lineage_id"],
+            split=fixed.SPLIT,
+            steps={str(step): dict(step=step, release=refs)},
+        ),
+    )
+    plan = json.loads(records["plan"])
+    intent = json.loads(records["intent"])
+    plan["owner"]["identity"] = plan["host"]
+    if step == 15:
+        plan.update(workflow="sample", result="summary")
+        pins["predecessor"] = seal("predecessor", plan.copy())
+        plan.update(
+            predecessor=pins["predecessor"]["sha256"],
+            previous_resets=0,
+            optimizer_calls=0,
+            automatic_retry=False,
+        )
+        intent["predecessor"] = plan["predecessor"]
+    expected["plan"] = seal("plan", plan)
+    review = expected["plan"]["sha256"]
+    intent["review"] = review
+    expected["intent"] = seal("intent", intent)
+    reply = seal(
+        "reply",
+        dict(
+            operation="arm",
+            passed=True,
+            observed=95,
+            identity=plan["host"],
+            review=review,
+        ),
+    )
+    expected["activation"] = seal("activation", dict(reply=reply))
+    observer = json.loads(records["observer"])
+    observer.update(
+        stopped=stopped, schema=pins["schema"], automatic_retry=False, observed=105
+    )
+    state = observer["rows"][str(step)]
+    host = json.loads(records["status"])
+    host.update(review=review, device_count=8)
+    if step == 15:
+        host["active"]["phase"] = "incomplete"
+        state["check"] = "interrupted"
+    elif host["active"]["phase"] == "running":
+        host["active"]["phase"] = "heldout_only"
+    state.update(review=review, phase=host["active"]["phase"], packed=True, qualified=4)
+    state["evidence"] = seal("status", host)
+    if "audit" in records:
+        peer = json.loads(records["audit"])
+        peer["audit_request"]["review"] = review
+        state["audit"] = seal("audit", peer)
+    expected["observer"] = seal("observer", observer)
+    if "proof" in records:
+        proof = json.loads(records["proof"])
+        proof["status"] = state
+        expected["proof"] = seal("proof", proof)
+    return split, panel
+
+
+@pytest.mark.parametrize(
+    "phase,label,graded",
+    [
+        ("waiting", "waiting", None),
+        ("running", "running", 2),
+        ("stopped", "stopped", 2),
+        ("pending", "awaiting audit", 297),
+        ("checking", "awaiting audit", 297),
+        ("complete", "verified", 297),
+    ],
+)
+@pytest.mark.parametrize("stopped", [False, True])
+def test_single_observer_stop_is_independent(
+    monkeypatch, phase, label, graded, stopped
+):
+    split, panel = single_panel(monkeypatch, phase, stopped=stopped)
+    original = encoded(panel)
+    view, score = audit.matched_evaluation(split, **panel)
+    if stopped and phase not in ("complete", "stopped"):
+        label = "observation stopped"
+    assert view["state"] == label and view["observer_stopped"] is stopped
+    assert view["graded"] == graded
+    assert (score is not None) == view["score_verified"] == (phase == "complete")
+    assert encoded(panel) == original
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_interrupted_recovery_and_audited_neighbor(monkeypatch, stopped):
+    split, recovered = single_panel(monkeypatch, step=15, stopped=stopped)
+    _, complete = single_panel(monkeypatch, "complete", stopped=stopped)
+    data = dashboard.snapshot(matched=[complete, recovered], split_bytes=split)
+    partial, verified = data["matched"]
+    assert partial["state"] == "interrupted" and partial["graded"] == 2
+    assert not partial["score_verified"] and "successes" not in partial
+    assert verified["state"] == "verified"
+    assert [item["checkpoint"] for item in data["trends"]] == [16]
+    assert [item["checkpoint"] for item in data["evaluations"]] == [16]
+    assert not any(
+        term in json.dumps(data) + dashboard.render(data)
+        for term in ("sample-run", "private-", "automatic_retry", "ledger_b64")
+    )
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ("lineage", lambda r: r.update(lineage_id="foreign")),
+        ("lineage", lambda r: r.update(split="other")),
+        ("lineage", lambda r: r["steps"].update(other={})),
+        ("plan", lambda r: r["owner"].update(identity="foreign")),
+        ("reply", lambda r: r.update(passed=False)),
+        ("reply", lambda r: r.update(passed=1)),
+        ("reply", lambda r: r.update(operation="status")),
+        ("reply", lambda r: r.update(identity="other")),
+        ("reply", lambda r: r.update(review="other")),
+        ("reply", lambda r: r.update(observed=89)),
+        ("reply", lambda r: r.update(observed=106)),
+        ("observer", lambda r: r["rows"].update(other={})),
+        ("observer", lambda r: r.update(observed=99)),
+        ("observer", lambda r: r.update(observed=111)),
+        ("observer", lambda r: r.update(automatic_retry=True)),
+        ("observer", lambda r: r.update(stopped=1)),
+        ("observer", lambda r: r.update(schema="another")),
+        ("status", lambda r: r.update(device_count=7)),
+        ("status", lambda r: r.update(device_count=8.0)),
+        ("status", lambda r: r["active"].update(phase="unknown")),
+    ],
+)
+@pytest.mark.parametrize("step", [15, 16])
+def test_single_rejects_resealed_records(monkeypatch, edit, step):
+    split, panel = single_panel(monkeypatch, step=step, edit=edit)
+    with pytest.raises(ValueError):
+        audit.matched_evaluation(split, **panel)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("packed", 1), ("qualified", 4.0), ("qualified", 3), ("phase", "incomplete")],
+)
+def test_single_qualification_precedes_scores(monkeypatch, field, value):
+    edit = ("observer", lambda r: r["rows"]["16"].update({field: value}))
+    split, panel = single_panel(monkeypatch, "complete", edit=edit)
+    with pytest.raises(ValueError, match="observation"):
+        audit.matched_evaluation(split, **panel)
+    data = dashboard.snapshot(matched=[panel], split_bytes=split)
+    assert data["matched"][0]["state"] == "unverified"
+    assert not data["evaluations"] and not data["trends"]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "checkpoint_reference",
+        "durable_reference",
+        "serving_ACK_reference",
+        "policy_reference",
+    ],
+)
+def test_single_binds_each_release_reference(monkeypatch, field):
+    def alter(record):
+        record["steps"]["16"]["release"][field]["bytes"] += 1
+
+    split, panel = single_panel(monkeypatch, "complete", edit=("lineage", alter))
+    with pytest.raises(ValueError, match="release"):
+        audit.matched_evaluation(split, **panel)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ("predecessor", lambda r: r.update(host="other")),
+        ("predecessor", lambda r: r.update(workflow="other")),
+        ("predecessor", lambda r: r.update(result="other")),
+        ("predecessor", lambda r: r.update(deadline=120)),
+        ("predecessor", lambda r: r.update(step=15.0)),
+        ("predecessor", lambda r: r.update(split="other")),
+        ("intent", lambda r: r.update(predecessor="other")),
+        ("plan", lambda r: r.update(predecessor="other")),
+        ("plan", lambda r: r.update(automatic_retry=True)),
+        ("plan", lambda r: r.update(optimizer_calls=False)),
+        ("plan", lambda r: r.update(optimizer_calls=1)),
+        ("plan", lambda r: r.update(previous_resets=1)),
+        ("plan", lambda r: r.update(previous_resets=False)),
+        ("observer", lambda r: r["rows"]["15"].update(check=None)),
+    ],
+)
+def test_single_recovery_retains_original_plan(monkeypatch, edit):
+    split, panel = single_panel(monkeypatch, step=15, edit=edit)
+    with pytest.raises(ValueError, match="recovery"):
+        audit.matched_evaluation(split, **panel)
+
+
+@pytest.mark.parametrize("name", ["lineage", "predecessor", "reply"])
+def test_single_checks_exact_record_bytes(monkeypatch, name):
+    split, panel = single_panel(monkeypatch, step=15)
+    panel["records"][name] += " "
+    with pytest.raises(ValueError, match="digest"):
+        audit.matched_evaluation(split, **panel)
+
+
+def test_single_recovery_cannot_produce_a_score(monkeypatch):
+    split, panel = single_panel(monkeypatch, "complete", step=15)
+    with pytest.raises(ValueError, match="recovery"):
+        audit.matched_evaluation(split, **panel)
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing row", "reorder", "token total", "proof", "birth"]
+)
+def test_single_observer_never_replaces_the_terminal_audit(monkeypatch, fault):
+    split, panel = single_panel(monkeypatch, "complete", stopped=True, fault=fault)
+    with pytest.raises(ValueError):
+        audit.matched_evaluation(split, **panel)
+
+
+@pytest.mark.parametrize("step", [14, 17])
+def test_single_preserves_scope_of_existing_panels(monkeypatch, step):
+    split, original = evidence(monkeypatch, step=step)
+    assert audit.matched_evaluation(split, **original)[0]["score_verified"]
+    split, panel = single_panel(monkeypatch, "complete", step=step)
+    with pytest.raises(ValueError, match="lineage"):
+        audit.matched_evaluation(split, **panel)
+
+
+@pytest.mark.parametrize("bad", [None, False, {}, "off"])
+def test_invalid_single_binding_never_falls_back_to_generic(monkeypatch, bad):
+    split, panel = single_panel(monkeypatch, "complete")
+    panel["expected"]["single"] = bad
+    with pytest.raises(ValueError):
+        audit.matched_evaluation(split, **panel)
+
+
+def test_observation_stop_does_not_claim_an_evaluator_stop(monkeypatch):
+    split, panel = single_panel(monkeypatch, stopped=True)
+    data = dashboard.snapshot(matched=[panel], split_bytes=split)
+    (view,) = data["matched"]
+    assert view["state"] == "observation stopped" and view["observer_stopped"] is True
+    assert view["graded"] == 2 and not view["score_verified"]
+    assert not data["trends"] and not data["evaluations"]
+    html = dashboard.render(data)
+    assert "observation stopped" in html and "heldout-task.csv" not in html
+    assert "successes" not in json.dumps(data)
