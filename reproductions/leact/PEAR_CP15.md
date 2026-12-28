@@ -274,6 +274,20 @@ To check an independently observed checkpoint, include a `single` object in the 
 
 The coverage field `observer_stopped` records whether observations ended. With no independent stop or interruption evidence, incomplete coverage displays **observation stopped**. The evaluator’s subsequent state is unknown. A worker fault or an explicit stop in the result still displays **stopped**. Only the existing audit of all 297 grades can verify a score.
 
+### Comparing a saved CP17 lineage before evaluation
+
+Use `tracking.pear_matched_evaluation.compare_evaluation_lineage` with `preview=True` to compare a proposed fixed panel with its CP16 predecessor. The default returns `None`. A match returns only the two checkpoint numbers. The existing single-panel activation and grade checks stay unchanged.
+
+Supply the authenticated CP16 result of `release` as `previous`. Pass the full `compare_export_inventory` input packet for CP17 as `export` and the full `compare_retained_observations` packet as `retention`, omitting both preview flags. The index must already appear in the refreshed queue. The check compares its parent and current checkpoint digests with the two releases.
+
+Supply four normalized UTF-8 JSON strings in `records`. Give each an independently trusted byte count and SHA-256 digest under the same key in `expected`, along with the trusted `lineage_id`. See `lineage_packet()` in `tests/unit/test_pear_matched_evaluation.py` for the field names.
+
+- `prior` and `current` each describe one step on the fixed split. Use the same settings digest and distinct opaque result labels. Include the exact release references and the current row’s policy parent and export identity.
+- `seal` binds the terminal update, parent, service digest, release references and time.
+- `capture` records a read-only observation at or after release. It must link the same index, release, service and export, and confirm a fresh result with no stop or prior output.
+
+Authenticate the underlying records and their normalization independently. Missing or inconsistent evidence raises `ValueError`. This comparison cannot verify tensor contents, authorize a launch or establish a score.
+
 ### Checking prompt length after a rendering rejection
 
 Use `tracking.pear_matched_evaluation.compare_rendered_prompt(records, expected=expected, preview=True)` to check one closed infrastructure failure. The default returns `None`. The preview reports token counts only. It cannot issue a retry, change a limit, add a grade or prove that the episode would have finished.

@@ -564,3 +564,138 @@ def compare_rendered_prompt(records, *, expected, preview=False):
     return dict(
         suffix_tokens=suffix, prompt_tokens=prompt, remaining_tokens=budget - prompt
     )
+
+
+def _lineage_row(document, release, step, lineage_id):
+    rows = document["steps"]
+    need(
+        release["scope"] == "GSPO"
+        and type(release["step"]) is int
+        and release["step"] == step
+        and document["split"] == fixed.SPLIT
+        and document["lineage_id"] == lineage_id
+        and isinstance(rows, dict)
+        and rows.keys() == {str(step)},
+        "expected one fixed checkpoint",
+    )
+    row = rows[str(step)]
+    policy = row["release"]["policy_reference"]
+    refs = dict(
+        policy_reference=policy,
+        checkpoint_reference=release["checkpoint"],
+        durable_reference=release["durable"],
+        serving_ACK_reference=release["ack"],
+    )
+    need(
+        type(row["step"]) is int
+        and row["step"] == step
+        and all(
+            type(r["bytes"]) is int
+            and r["bytes"] > 0
+            and re.fullmatch("[a-f0-9]{64}", r["sha256"])
+            for r in refs.values()
+        )
+        and policy["sha256"] == release["policy_sha256"]
+        and _canonical(row["release"]) == _canonical(refs)
+        and isinstance(row["result"], str)
+        and row["result"].strip(),
+        "different evaluation release",
+    )
+    return row
+
+
+def compare_evaluation_lineage(
+    previous, *, export, retention, records, expected, preview=False
+):
+    """Compare a saved step 17 evaluation lineage with its step 16 predecessor.
+
+    Supply independently authenticated release, retention and export inputs and
+    four pinned normalized records. This check neither activates nor grades a panel.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+
+    from .pear_checkpoint_ingestion import compare_retained_observations
+    from .pear_matched_libero import compare_export_inventory
+
+    try:
+        released = export["released"]
+        inventory = compare_export_inventory(**export, preview=True)
+        progress = compare_retained_observations(**retention, preview=True)
+        index = retention["index"]
+        need(
+            progress == dict(queue_through=17, index_step=17)
+            and index["checkpoint"] == released["checkpoint"]["sha256"]
+            and index["prior"] == previous["checkpoint"]["sha256"]
+            and index["prior"] != index["checkpoint"],
+            "missing or different retained release",
+        )
+        prior, current, seal, capture = (
+            _checked(records[k], expected[k])
+            for k in ("prior", "current", "seal", "capture")
+        )
+        run = expected["lineage_id"]
+        need(isinstance(run, str) and run.strip(), "missing lineage")
+        old = _lineage_row(prior, previous, 16, run)
+        new = _lineage_row(current, released, 17, run)
+        need(
+            re.fullmatch("[a-f0-9]{64}", prior["settings"])
+            and prior["settings"] == current["settings"]
+            and _canonical(new["previous_policy"])
+            == _canonical(old["release"]["policy_reference"])
+            and previous["policy_sha256"] != released["policy_sha256"]
+            and new["result"] != old["result"]
+            and new["release"]["policy_reference"]["bytes"] == len(export["policy"])
+            and isinstance(new["model"], str)
+            and new["model"].strip()
+            and new["model"] == released["served_id"],
+            "different settings, policy parent or result identity",
+        )
+        need(
+            type(seal["step"]) is type(seal["completed_updates"]) is int
+            and seal["step"] == 17
+            and seal["completed_updates"] == 10
+            and seal["replay"] is False
+            and seal["parent"] != seal["update"]
+            and all(
+                re.fullmatch("[a-f0-9]{64}", seal[k])
+                for k in ("parent", "update", "service")
+            )
+            and new["parent"] == seal["parent"]
+            and _canonical(new["release"]) == _canonical(seal["release"]),
+            "different terminal release",
+        )
+        need(
+            capture["read_only"] is True
+            and capture["errors"] == []
+            and type(capture["step"]) is int
+            and capture["step"] == 17
+            and _canonical(capture["index"]) == _canonical(index)
+            and _canonical(capture["release"]) == _canonical(new["release"])
+            and all(capture[k] == seal[k] for k in ("parent", "update", "service"))
+            and _stamp(capture["observed"]) >= _stamp(seal["released"]),
+            "different or stale retained observation",
+        )
+        need(
+            capture["metadata_only"] is True
+            and capture["stopped"] is False
+            and capture["prior_output"] is False
+            and capture["result"] == new["result"]
+            and capture["fingerprint"] == new["fingerprint"] == released["fingerprint"]
+            and _canonical(capture["bundle"])
+            == _canonical(new["bundle"])
+            == _canonical(released["inference_bundle"])
+            and _canonical(capture["inventory"]) == _canonical(inventory),
+            "held, reused or inconsistent export evidence",
+        )
+        return dict(previous=16, checkpoint=17)
+    except (
+        KeyError,
+        TypeError,
+        IndexError,
+        ArithmeticError,
+        OSError,
+        RecursionError,
+    ) as exc:
+        raise ValueError("incomplete evaluation lineage") from exc

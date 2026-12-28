@@ -1002,3 +1002,305 @@ def test_rendered_prompt_leaves_stopped_panel_ungraded(monkeypatch):
     result = audit.compare_rendered_prompt(**packet, preview=True)
     assert result["remaining_tokens"] == 14
     assert audit.matched_evaluation(split, **panel) == (before, None)
+
+
+def lineage_packet():
+    """Build an in-memory queue and a one-weight export for the same release."""
+
+    def label(value):
+        return digest(value.encode())
+
+    def ref(data):
+        return dict(bytes=len(data), sha256=digest(data))
+
+    def release(step):
+        return dict(
+            scope="GSPO",
+            step=step,
+            checkpoint=ref(f"model {step}".encode()),
+            durable=ref(f"event {step}".encode()),
+            ack=ref(f"ack {step}".encode()),
+        )
+
+    prior, current = release(16), release(17)
+    prior_policy = ref(b"prior")
+    prior["policy_sha256"] = prior_policy["sha256"]
+    part = dict(file="sample.safetensors", offset=0, elements=2, bytes=24)
+    origin = dict(
+        source_checkpoint_reference=current["checkpoint"],
+        unmerged_checkpoint_reference=ref(b"source"),
+        base_checkpoint_manifest_reference=ref(b"base"),
+        model_revision="test",
+        logical_step=17,
+        context={"example": True},
+        parameter_order=["unit"],
+        weights=dict(unit=dict(dtype="float32", parts=[part])),
+    )
+    fingerprint = digest(encoded(origin))
+    manifest = encoded(
+        dict(
+            **origin,
+            tensor_count=1,
+            total_elements=2,
+            raw_FP32_weight_bytes=8,
+            qualification_only=False,
+            optimizer_moments_exported=False,
+            merge_performed=False,
+            dtype_cast_performed=False,
+            inference_fingerprint_sha256=fingerprint,
+        )
+    )
+    bundle = ref(manifest)
+    marker = encoded(
+        dict(
+            checkpoint_reference=current["checkpoint"],
+            inference_fingerprint_sha256=fingerprint,
+        )
+    )
+    policy = encoded(
+        dict(
+            checkpoint_reference=current["checkpoint"],
+            inference_bundle_reference=bundle,
+            model_revision="test",
+            adapter_step=17,
+            logical_step=17,
+            qualification_only=False,
+            weights_fingerprint_sha256=fingerprint,
+            inference_fingerprint_sha256=fingerprint,
+        )
+    )
+    current.update(
+        fingerprint=fingerprint,
+        weights=origin["unmerged_checkpoint_reference"],
+        served_id="example",
+        inference_bundle=bundle,
+        policy_sha256=digest(policy),
+    )
+    export = dict(
+        released=current,
+        policy=policy,
+        marker=marker,
+        manifest=manifest,
+        readback=manifest,
+        expected=dict(
+            tensor_count=1, total_elements=2, part_count=1, marker_sha256=digest(marker)
+        ),
+        files=[
+            dict(name="manifest", regular=True, bytes=len(manifest)),
+            dict(name="marker", regular=True, bytes=len(marker)),
+            dict(name=part["file"], regular=True, bytes=part["bytes"]),
+        ],
+    )
+
+    prefix = [dict(step=i, checkpoint=label(f"model {i}")) for i in range(17)]
+    observations = []
+    final = []
+    for step in range(8, 17):
+        body = f"row {step}".encode()
+        prefix[step]["observation"] = digest(body)
+        observations.append(dict(step=step, registered=body, latest=body))
+        final.append(digest(body))
+    index = dict(
+        step=17,
+        prior=prefix[-1]["checkpoint"],
+        checkpoint=current["checkpoint"]["sha256"],
+        evidence=label("index"),
+    )
+    retention = dict(
+        queue=prefix + [index],
+        observations=observations,
+        index=index,
+        expected=dict(prefix=prefix, final=final, index=index),
+    )
+
+    def row(saved, policy_ref, result):
+        refs = dict(
+            policy_reference=policy_ref,
+            checkpoint_reference=saved["checkpoint"],
+            durable_reference=saved["durable"],
+            serving_ACK_reference=saved["ack"],
+        )
+        return dict(step=saved["step"], release=refs, result=result)
+
+    left = row(prior, prior_policy, "earlier")
+    right = row(current, ref(policy), "later")
+    right.update(
+        previous_policy=prior_policy,
+        parent=label("parent"),
+        model="example",
+        bundle=bundle,
+        fingerprint=fingerprint,
+    )
+    common = dict(
+        lineage_id="example", settings=label("fixed settings"), split=fixed.SPLIT
+    )
+    shared = dict(
+        step=17,
+        parent=right["parent"],
+        update=label("update"),
+        service=label("source"),
+        release=right["release"],
+    )
+    rows = dict(
+        prior=dict(**common, steps={"16": left}),
+        current=dict(**common, steps={"17": right}),
+        seal=dict(**shared, completed_updates=10, replay=False, released=80),
+        capture=dict(
+            **shared,
+            observed=85,
+            index=index,
+            read_only=True,
+            errors=[],
+            fingerprint=fingerprint,
+            bundle=bundle,
+            result="later",
+            metadata_only=True,
+            stopped=False,
+            prior_output=False,
+            inventory=dict(
+                checkpoint=17,
+                files=3,
+                bytes=len(manifest) + len(marker) + part["bytes"],
+            ),
+        ),
+    )
+    return dict(
+        previous=prior,
+        export=export,
+        retention=retention,
+        records={k: encoded(v).decode() for k, v in rows.items()},
+        expected=dict(
+            lineage_id="example", **{k: ref(encoded(v)) for k, v in rows.items()}
+        ),
+    )
+
+
+def test_evaluation_lineage_is_separate_from_grading(monkeypatch):
+    packet = lineage_packet()
+    snapshot = repr(packet)
+    assert audit.compare_evaluation_lineage(**dict(packet, export=None)) is None
+    with pytest.raises(ValueError, match="literal preview"):
+        audit.compare_evaluation_lineage(**packet, preview=1)
+    assert audit.compare_evaluation_lineage(**packet, preview=True) == dict(
+        previous=16, checkpoint=17
+    )
+    assert repr(packet) == snapshot
+    split, panel = single_panel(monkeypatch, step=17)
+    with pytest.raises(ValueError, match="single-checkpoint lineage"):
+        audit.matched_evaluation(split, **panel)
+
+
+@pytest.mark.parametrize("name", ["prior", "current", "seal", "capture"])
+def test_evaluation_lineage_authenticates_each_record(name):
+    packet = lineage_packet()
+    packet["records"][name] += " "
+    with pytest.raises(ValueError, match="digest changed"):
+        audit.compare_evaluation_lineage(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "path,bad",
+    [
+        ("prior.lineage_id", "other"),
+        ("prior.split", "other"),
+        ("current.settings", "other"),
+        ("current.steps", {}),
+        ("prior.steps.16.step", 16.0),
+        ("prior.steps.16.release.checkpoint_reference", {}),
+        ("current.steps.17.result", "earlier"),
+        ("current.steps.17.model", "other"),
+        ("current.steps.17.previous_policy", {}),
+        ("current.steps.17.parent", "other"),
+        ("current.steps.17.release.durable_reference", {}),
+        ("current.steps.17.release.serving_ACK_reference", {}),
+        ("current.steps.17.release.policy_reference", {}),
+        ("current.steps.17.bundle", {}),
+        ("current.steps.17.fingerprint", "other"),
+        ("seal.step", 16),
+        ("seal.completed_updates", 10.0),
+        ("seal.replay", True),
+        ("seal.release", {}),
+        ("seal.update", "changed"),
+        ("seal.released", 86),
+        ("capture.index", {}),
+        ("capture.release", {}),
+        ("capture.step", 16),
+        ("capture.parent", "other"),
+        ("capture.service", "other"),
+        ("capture.update", "other"),
+        ("capture.read_only", 1),
+        ("capture.errors", ["incomplete"]),
+        ("capture.observed", 79),
+        ("capture.metadata_only", False),
+        ("capture.prior_output", True),
+        ("capture.stopped", True),
+        ("capture.result", "other"),
+        ("capture.inventory.bytes", 1),
+        ("capture.inventory.files", 3.0),
+        ("capture.bundle", {}),
+        ("capture.fingerprint", "other"),
+    ],
+)
+def test_evaluation_lineage_rejects_resealed_conflicts(path, bad):
+    packet = lineage_packet()
+    name, *fields = path.split(".")
+    record = json.loads(packet["records"][name])
+    target = record
+    for field in fields[:-1]:
+        target = target[field]
+    target[fields[-1]] = bad
+    data = encoded(record)
+    packet["records"][name] = data.decode()
+    packet["expected"][name] = dict(bytes=len(data), sha256=digest(data))
+    with pytest.raises(ValueError):
+        audit.compare_evaluation_lineage(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "ahead",
+        "other",
+        "order",
+        "observation",
+        "manifest",
+        "file",
+        "previous",
+        "policy",
+    ],
+)
+def test_evaluation_lineage_rechecks_retention_and_export_inputs(bad):
+    packet = lineage_packet()
+    retained = packet["retention"]
+    supplied = packet["export"]
+    if bad == "ahead":
+        retained["queue"].pop()
+    elif bad == "other":
+        retained["index"]["checkpoint"] = digest(b"a different successor")
+    elif bad == "order":
+        retained["queue"].reverse()
+    elif bad == "observation":
+        retained["observations"][-1]["latest"] = b"other"
+    elif bad == "manifest":
+        supplied["readback"] += b" "
+    elif bad == "file":
+        supplied["files"].pop()
+    elif bad == "previous":
+        packet["previous"]["checkpoint"]["sha256"] = digest(b"other")
+    else:
+        packet["previous"]["policy_sha256"] = supplied["released"]["policy_sha256"]
+    with pytest.raises(ValueError):
+        audit.compare_evaluation_lineage(**packet, preview=True)
+
+
+def test_evaluation_lineage_rechecks_policy_size_even_when_reports_agree():
+    packet = lineage_packet()
+    for name in ("current", "seal", "capture"):
+        obj = json.loads(packet["records"][name])
+        row = obj["steps"]["17"] if name == "current" else obj
+        row["release"]["policy_reference"]["bytes"] += 1
+        raw = encoded(obj)
+        packet["records"][name] = raw.decode()
+        packet["expected"][name] = dict(bytes=len(raw), sha256=digest(raw))
+    with pytest.raises(ValueError, match="policy parent"):
+        audit.compare_evaluation_lineage(**packet, preview=True)
