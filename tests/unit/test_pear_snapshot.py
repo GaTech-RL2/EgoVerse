@@ -992,3 +992,174 @@ def test_service_window_rejects_an_unknown_phase():
     packet["row"]["successor_update"]["phase"] = "unknown"
     with pytest.raises(ValueError, match="service window"):
         progress.service_window(ledger=packet, expires_at=1300, preview=True)
+
+
+def metadata_capture(path="run/log/state/state.json", size=2):
+    body = b"{}"[:size].ljust(size)
+    record = dict(path=path, body=body, regular=True, symlink_free=True, stable=True)
+    expected = dict(path=path, bytes=size, sha256=progress.sha(body))
+    return dict(records=[record], journal_root="run/log", expected=[expected])
+
+
+def test_journal_read_sizes_are_opt_in_and_return_only_counts():
+    packet = metadata_capture()
+    saved = deepcopy(packet)
+    assert progress.journal_read_sizes(None, journal_root=None, expected=None) is None
+    with pytest.raises(ValueError, match="preview"):
+        progress.journal_read_sizes(**packet, preview=1)
+    assert progress.journal_read_sizes(**packet, preview=True) == {
+        "reads": 1,
+        "bytes": 2,
+    }
+    assert packet == saved
+
+
+@pytest.mark.parametrize(
+    "path,mib",
+    [
+        ("run/log/state/state.json", 4),
+        ("run/log/state/events/00000000.json", 4),
+        ("run/log/state/events/99999999.json", 4),
+        ("run/log/state/events/0000031.json", 2),
+        ("run/log/state/events/100000000.json", 2),
+        ("run/log/state/events/1234567a.json", 2),
+        ("run/log/state/events/1234567\u0668.json", 2),
+        ("run/log/state/events/archive/00000010.json", 2),
+        ("run/log/queue/state.json", 2),
+        ("run/logs/state/state.json", 2),
+        ("state/state.json", 2),
+        ("other.json", 2),
+    ],
+)
+def test_journal_read_sizes_enforce_exact_boundaries(path, mib):
+    size = mib << 20
+    packet = metadata_capture(path, size)
+    assert progress.journal_read_sizes(**packet, preview=True)["bytes"] == size
+    oversized = metadata_capture(path, size + 1)
+    oversized["expected"][0]["limit"] = 8 << 20
+    with pytest.raises(ValueError, match="metadata size"):
+        progress.journal_read_sizes(**oversized, preview=True)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/run/log/state/state.json",
+        "run/log/state/events/12345678Xjson",
+        "run/log/state/state.JSON",
+        "run/./log/state/state.json",
+        "run/log/state/../state/state.json",
+        "run//log/state/state.json",
+        "run/log/state/.json",
+        "run/log/state/state.json\n",
+        r"run\log\state\state.json",
+        None,
+    ],
+)
+def test_journal_read_sizes_reject_invalid_paths_before_size(path):
+    packet = metadata_capture(path, (4 << 20) + 1)
+    with pytest.raises(ValueError, match="metadata path"):
+        progress.journal_read_sizes(**packet, preview=True)
+
+
+def test_journal_read_sizes_bind_the_root_independently():
+    packet = metadata_capture(size=(2 << 20) + 1)
+    assert progress.journal_read_sizes(**packet, preview=True)["reads"] == 1
+    packet["journal_root"] = "another"
+    with pytest.raises(ValueError, match="metadata size"):
+        progress.journal_read_sizes(**packet, preview=True)
+    packet["journal_root"] = "run/../log"
+    with pytest.raises(ValueError, match="journal root"):
+        progress.journal_read_sizes(**packet, preview=True)
+
+
+@pytest.mark.parametrize("flag", ["regular", "symlink_free", "stable"])
+@pytest.mark.parametrize("value", [False, 1, None])
+def test_journal_read_sizes_require_capture_evidence(flag, value):
+    packet = metadata_capture()
+    packet["records"][0][flag] = value
+    with pytest.raises(ValueError, match="unsafe metadata"):
+        progress.journal_read_sizes(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        ("path", "another.json", "metadata path"),
+        ("bytes", 3, "reference mismatch"),
+        ("bytes", 2.0, "reference mismatch"),
+        ("sha256", digest("[]"), "reference mismatch"),
+        ("sha256", None, "reference mismatch"),
+        ("limit", 1, "metadata size"),
+        ("limit", True, "metadata size"),
+        ("limit", 2.0, "metadata size"),
+        ("limit", -1, "metadata size"),
+        ("override", 3, "invalid metadata record"),
+    ],
+)
+def test_journal_read_sizes_check_independent_references(field, value, error):
+    packet = metadata_capture()
+    packet["expected"][0][field] = value
+    with pytest.raises(ValueError, match=error):
+        progress.journal_read_sizes(**packet, preview=True)
+
+
+def test_journal_read_sizes_check_contents_order_and_count():
+    packet = metadata_capture()
+    event = metadata_capture("run/log/state/events/00000001.json")
+    for key in ("records", "expected"):
+        packet[key].extend(event[key])
+    packet["expected"][0]["limit"] = 2
+    assert progress.journal_read_sizes(**packet, preview=True)["reads"] == 2
+    packet["records"].reverse()
+    with pytest.raises(ValueError, match="metadata path"):
+        progress.journal_read_sizes(**packet, preview=True)
+    packet["records"].reverse()
+    packet["records"][1]["body"] = b"[]"
+    with pytest.raises(ValueError, match="reference mismatch"):
+        progress.journal_read_sizes(**packet, preview=True)
+    packet["expected"].pop()
+    with pytest.raises(ValueError, match="incomplete"):
+        progress.journal_read_sizes(**packet, preview=True)
+
+
+@pytest.mark.parametrize("size,count", [(2, 512), (4 << 20, 12)])
+def test_journal_read_sizes_charge_every_read(size, count):
+    packet = metadata_capture(size=size)
+    for key in ("records", "expected"):
+        packet[key] *= count
+    assert progress.journal_read_sizes(**packet, preview=True) == {
+        "reads": count,
+        "bytes": size * count,
+    }
+    extra = metadata_capture(size=1)
+    for key in ("records", "expected"):
+        packet[key].extend(extra[key])
+    with pytest.raises(ValueError, match="excessive|size"):
+        progress.journal_read_sizes(**packet, preview=True)
+
+
+def test_journal_read_sizes_reject_empty_and_nonbyte_inputs():
+    packet = metadata_capture(size=0)
+    with pytest.raises(ValueError, match="metadata size"):
+        progress.journal_read_sizes(**packet, preview=True)
+    packet["records"][0]["body"] = "{}"
+    with pytest.raises(ValueError, match="metadata size"):
+        progress.journal_read_sizes(**packet, preview=True)
+    with pytest.raises(ValueError, match="incomplete"):
+        progress.journal_read_sizes([], expected=[], journal_root="log", preview=True)
+
+
+def test_journal_read_sizes_leave_collection_spec_limit_unchanged():
+    packet = advanced()
+    spec = packet["row"]["collection_spec"]
+    raw = base64.b64decode(spec["base64"])
+    for size in (2 << 20, (2 << 20) + 1):
+        data = raw.ljust(size)
+        spec["base64"] = base64.b64encode(data).decode()
+        spec["reference"].update(bytes=size, sha256=progress.sha(data))
+        if size == 2 << 20:
+            assert progress.project(**packet)["advanced"]
+        else:
+            with pytest.raises(ValueError, match="unrelated source spec"):
+                progress.project(**packet)

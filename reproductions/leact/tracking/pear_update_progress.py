@@ -310,3 +310,76 @@ def service_window(*, ledger, expires_at, step=16, preview=False):
         f"outside the step {step} service window",
     )
     return report
+
+
+def journal_read_sizes(records, *, journal_root, expected, preview=False):
+    """Compare an ordered capture with independent file references.
+
+    All paths are relative labels. The caller authenticates file type, link
+    and stability observations separately. No paths are opened or resolved.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+
+    def relative(label):
+        return type(label) is str and all(
+            part not in (".", "..") and re.fullmatch(r"[\w.-]+", part)
+            for part in label.split("/")
+        )
+
+    need(relative(journal_root), "invalid journal root")
+    need(
+        type(records) in (list, tuple)
+        and type(expected) in (list, tuple)
+        and 0 < len(records) == len(expected) <= 512,
+        "incomplete or excessive metadata reads",
+    )
+    state = journal_root + "/state"
+    total = 0
+    for record, ref in zip(records, expected):
+        need(
+            type(record) is dict
+            and record.keys() == {"path", "body", "regular", "symlink_free", "stable"}
+            and type(ref) is dict
+            and ref.keys() - {"limit"} == {"path", "bytes", "sha256"},
+            "invalid metadata record or reference",
+        )
+        path = record["path"]
+        need(
+            relative(path)
+            and path.endswith(".json")
+            and path.rsplit("/", 1)[-1] != ".json"
+            and type(ref["path"]) is str
+            and ref["path"] == path,
+            "invalid or mismatched metadata path",
+        )
+        need(
+            record["regular"] is True
+            and record["symlink_free"] is True
+            and record["stable"] is True,
+            "unsafe metadata capture",
+        )
+        directory, _, name = path.rpartition("/")
+        large = (directory == state and name == "state.json") or (
+            directory == state + "/events" and re.fullmatch(r"[0-9]{8}\.json", name)
+        )
+        ceiling = (4 if large else 2) << 20
+        limit = ref.get("limit", ceiling)
+        body = record["body"]
+        need(
+            type(body) is bytes
+            and type(limit) is int
+            and 0 < len(body) <= min(limit, ceiling)
+            and total + len(body) <= 48 << 20,
+            "metadata size outside budget",
+        )
+        need(
+            type(ref["bytes"]) is int
+            and ref["bytes"] == len(body)
+            and type(ref["sha256"]) is str
+            and ref["sha256"] == sha(body),
+            "metadata reference mismatch",
+        )
+        total += len(body)
+    return {"reads": len(records), "bytes": total}

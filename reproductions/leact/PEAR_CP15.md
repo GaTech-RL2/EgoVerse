@@ -109,6 +109,14 @@ Pass the same ledger inputs used by `project`. Each normalized status dictionary
 
 The default returns `None`. A preview checks both observations against the validated ledger, so identical reports with incorrect counts also fail. The result is the ordinary aggregate projection. Agreement at the two endpoints cannot establish continuous stability or live execution.
 
+### Checking the size of saved journal reads
+
+Use `pear_update_progress.journal_read_sizes(records, journal_root="run/log", expected=refs, preview=True)` to check an ordered capture without opening files. Each record supplies a relative `path`, raw `body` bytes and three verified flags set to true, `regular`, `symlink_free` and `stable`. The caller must establish these facts during capture, including checking parent directories for links. Supply a separate trusted reference for every read, in order, with its `path`, `bytes` count and `sha256` digest. An optional positive integer `limit` in each reference can lower the byte ceiling.
+
+For that root, only `run/log/state/state.json` and direct children of `run/log/state/events/` named with eight ASCII digits followed by `.json` may use up to 4 MiB. Other JSON records retain the 2 MiB limit. Use slash-separated labels made of word characters, dots and hyphens. Empty components, `.` and `..` are invalid.
+
+A capture may contain 1 to 512 reads totaling at most 48 MiB. Each repeated read counts again. The default returns `None`. A preview returns only `reads` and `bytes`. It checks the supplied bytes and references without parsing JSON, measuring elapsed time or replaying events. The collection specification still has its separate 2 MiB limit.
+
 ### Checking progress before serving
 
 Use `pear_update_progress.service_window(ledger=packet, expires_at=cutoff, preview=True)` with the same authenticated ledger inputs as `project`. Supply `now` and the independent cutoff in Unix seconds. The observation must be between zero and 180 seconds old, inclusive. Even a fresh observation fails if `now` equals or exceeds the cutoff.
