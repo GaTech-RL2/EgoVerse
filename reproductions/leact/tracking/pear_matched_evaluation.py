@@ -475,3 +475,92 @@ def compare_startup_plans(original, proposed, status, *, preview=False):
         "unexpected optimizer, acknowledgement or retry",
     )
     return "panel_unchanged"
+
+
+def compare_rendered_prompt(records, *, expected, preview=False):
+    """Check a rejected rendering against the original sampled prefix, offline.
+
+    The caller authenticates the four normalized records and limits independently.
+    Only an exact rejection with strictly positive headroom yields counts.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+
+    def count(value, *, minimum=1):
+        need(type(value) is int and value >= minimum, "invalid token or turn count")
+        return value
+
+    try:
+        episode, sample, history, rejection = (
+            _checked(records[name], expected[name])
+            for name in ("episode", "sample", "history", "rejection")
+        )
+        for field in ("case", "policy"):
+            value = expected[field]
+            need(
+                type(value) is str
+                and value
+                and value.strip() == value
+                and all(
+                    row[field] == value for row in (episode, sample, history, rejection)
+                ),
+                f"different evaluation {field}",
+            )
+        turns = count(episode["turns"])
+        need(
+            all(count(row["turns"]) == turns for row in (sample, history, rejection)),
+            "different observation turn",
+        )
+        need(
+            episode["status"] == "infrastructure"
+            and episode["closed"] is True
+            and count(episode["unresolved"], minimum=0) == 0
+            and episode["grade"] is None
+            and episode["reward"] is None
+            and episode["retried"] is False
+            and episode["continued"] is False,
+            "expected an ungraded, closed episode",
+        )
+        budget = count(expected["budget"])
+        need(
+            count(history["request_limit"])
+            == count(rejection["request_limit"])
+            == count(rejection["reported_limit"])
+            == budget
+            and history["truncated"] is False
+            and history["boundary_verified"] is True
+            and rejection["bad_request"] is True
+            and rejection["lower_bound"] is False,
+            "unverified rendering rejection",
+        )
+        accepted = count(sample["total"])
+        newline = count(sample["newline_tokens"], minimum=0)
+        need(
+            sample["usage_verified"] is True
+            and sample["stopped"] is True
+            and sample["eos"] is True
+            and count(sample["prompt"]) + count(sample["completion"])
+            == accepted
+            <= budget
+            and newline <= 1,
+            "inconsistent accepted sample",
+        )
+        previous = count(history["tokens"])
+        rejected = count(rejection["tokens"])
+        render_limit = count(expected["render_limit"])
+        model_limit = count(expected["model_limit"])
+        need(
+            previous < rejected and budget < rejected < render_limit <= model_limit,
+            "unverified rendering limits",
+        )
+    except (KeyError, TypeError, IndexError, RecursionError, ArithmeticError) as exc:
+        raise ValueError("incomplete prompt evidence") from exc
+
+    # Retain the verified boundary newline when replacing the rendered history.
+    suffix = rejected - previous + newline
+    prompt = accepted + suffix
+    need(prompt < budget, "no positive episode headroom")
+    return dict(
+        suffix_tokens=suffix, prompt_tokens=prompt, remaining_tokens=budget - prompt
+    )

@@ -813,3 +813,192 @@ def test_observation_stop_does_not_claim_an_evaluator_stop(monkeypatch):
     html = dashboard.render(data)
     assert "observation stopped" in html and "heldout-task.csv" not in html
     assert "successes" not in json.dumps(data)
+
+
+def prompt_records():
+    common = dict(case="scene", policy="policy", turns=2)
+    return {
+        "episode": dict(
+            **common,
+            status="infrastructure",
+            closed=True,
+            unresolved=0,
+            grade=None,
+            reward=None,
+            retried=False,
+            continued=False,
+        ),
+        "sample": dict(
+            **common,
+            prompt=50,
+            completion=15,
+            total=65,
+            stopped=True,
+            eos=True,
+            usage_verified=True,
+            newline_tokens=1,
+        ),
+        "history": dict(
+            **common,
+            tokens=90,
+            request_limit=100,
+            boundary_verified=True,
+            truncated=False,
+        ),
+        "rejection": dict(
+            **common,
+            tokens=110,
+            request_limit=100,
+            reported_limit=100,
+            bad_request=True,
+            lower_bound=False,
+        ),
+    }
+
+
+def prompt_packet(rows):
+    expected = dict(
+        case="scene", policy="policy", budget=100, render_limit=120, model_limit=128
+    )
+    records = {}
+    for name, row in rows.items():
+        data = encoded(row)
+        expected[name] = dict(bytes=len(data), sha256=digest(data))
+        records[name] = data.decode()
+    return dict(records=records, expected=expected)
+
+
+def test_rendered_prompt_preview_returns_only_counts_without_mutation():
+    packet = prompt_packet(prompt_records())
+    assert audit.compare_rendered_prompt(None, expected=None) is None
+    with pytest.raises(ValueError, match="literal preview"):
+        audit.compare_rendered_prompt(**packet, preview=1)
+    for _ in range(2):
+        assert audit.compare_rendered_prompt(**packet, preview=True) == {
+            "suffix_tokens": 21,
+            "prompt_tokens": 86,
+            "remaining_tokens": 14,
+        }
+        assert packet == prompt_packet(prompt_records())
+
+
+@pytest.mark.parametrize(
+    ("newline", "history", "remaining"),
+    [(0, 76, 1), (1, 77, 1), (0, 75, 0), (1, 76, 0), (1, 75, -1)],
+)
+def test_rendered_prompt_keeps_a_strict_episode_boundary(newline, history, remaining):
+    rows = prompt_records()
+    rows["history"]["tokens"] = history
+    rows["sample"]["newline_tokens"] = newline
+    packet = prompt_packet(rows)
+    if remaining <= 0:
+        with pytest.raises(ValueError, match="headroom"):
+            audit.compare_rendered_prompt(**packet, preview=True)
+    else:
+        result = audit.compare_rendered_prompt(**packet, preview=True)
+        assert result == dict(suffix_tokens=34, prompt_tokens=99, remaining_tokens=1)
+
+
+@pytest.mark.parametrize("name", ["episode", "sample", "history", "rejection"])
+@pytest.mark.parametrize(
+    "fault", ["digest", "length", "absent", "case", "policy", "turns"]
+)
+def test_rendered_prompt_binds_each_record(name, fault):
+    rows = prompt_records()
+    if fault in {"case", "policy", "turns"}:
+        rows[name][fault] = 3 if fault == "turns" else "unrelated"
+    packet = prompt_packet(rows)
+    if fault == "digest":
+        packet["records"][name] = packet["records"][name].replace("scene", "other")
+    elif fault == "length":
+        packet["expected"][name]["bytes"] += 1
+    elif fault == "absent":
+        del packet["expected"][name]
+    with pytest.raises(ValueError):
+        audit.compare_rendered_prompt(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "field", "value"),
+    [
+        ("episode", "status", "complete"),
+        ("episode", "closed", 1),
+        ("episode", "unresolved", 1),
+        ("episode", "unresolved", False),
+        ("episode", "grade", 0),
+        ("episode", "reward", 0),
+        ("episode", "retried", True),
+        ("episode", "continued", True),
+        ("sample", "usage_verified", False),
+        ("sample", "stopped", False),
+        ("sample", "eos", False),
+        ("sample", "total", 64),
+        ("sample", "total", 65.0),
+        ("sample", "prompt", 0),
+        ("sample", "completion", -1),
+        ("sample", "newline_tokens", 2),
+        ("sample", "newline_tokens", -1),
+        ("sample", "newline_tokens", True),
+        ("history", "tokens", 0),
+        ("history", "tokens", 110),
+        ("history", "tokens", 111),
+        ("history", "boundary_verified", False),
+        ("history", "truncated", True),
+        ("history", "request_limit", 101),
+        ("rejection", "request_limit", 99),
+        ("rejection", "reported_limit", 101),
+        ("rejection", "bad_request", False),
+        ("rejection", "lower_bound", True),
+        ("rejection", "tokens", 100),
+        ("rejection", "tokens", 120),
+        ("rejection", "tokens", "110"),
+    ],
+)
+def test_rendered_prompt_rejects_inconsistent_or_missing_evidence(name, field, value):
+    rows = prompt_records()
+    rows[name][field] = value
+    with pytest.raises(ValueError):
+        audit.compare_rendered_prompt(**prompt_packet(rows), preview=True)
+    del rows[name][field]
+    with pytest.raises(ValueError):
+        audit.compare_rendered_prompt(**prompt_packet(rows), preview=True)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("budget", 101),
+        ("render_limit", 110),
+        ("model_limit", 119),
+        ("model_limit", 120.0),
+        ("render_limit", None),
+    ],
+)
+def test_rendered_prompt_checks_independent_limits(field, value):
+    packet = prompt_packet(prompt_records())
+    packet["expected"][field] = value
+    with pytest.raises(ValueError):
+        audit.compare_rendered_prompt(**packet, preview=True)
+
+
+def test_rendered_prompt_allows_equal_model_and_render_limits():
+    packet = prompt_packet(prompt_records())
+    packet["expected"].update(render_limit=111, model_limit=111)
+    assert (
+        audit.compare_rendered_prompt(**packet, preview=True)["remaining_tokens"] == 14
+    )
+
+
+def test_rendered_prompt_leaves_stopped_panel_ungraded(monkeypatch):
+    split, panel = evidence(monkeypatch, "stopped")
+    before, score = audit.matched_evaluation(split, **panel)
+    assert score is None and before["ungraded"] == 1
+    rows = prompt_records()
+    policy = panel["released"]["policy_sha256"]
+    for row in rows.values():
+        row.update(case="2", policy=policy)
+    packet = prompt_packet(rows)
+    packet["expected"].update(case="2", policy=policy)
+    result = audit.compare_rendered_prompt(**packet, preview=True)
+    assert result["remaining_tokens"] == 14
+    assert audit.matched_evaluation(split, **panel) == (before, None)
