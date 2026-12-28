@@ -248,3 +248,54 @@ def ratio_metrics(current, behavior, advantage):
         or (advantage < 0 and ratio < 1 - 0.015),
         generated_tokens=current.numel(),
     )
+
+
+def suite_loss_preview(
+    scores, sampled_q, advantage, *, generated_tokens, suite, weights, preview=False
+):
+    """Compare a single weighted episode with the fixed world32 objective.
+
+    Supply an independently authenticated training suite and the entire recipe
+    weight table. The returned gradient bounds apply to the pre-reduction loss
+    and separate full-vocabulary logits at each generated position.
+    """
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+
+    recipe = {"libero-pear-standard": 1.0, "procedural_reasoning": 0.25}
+    need(type(suite) is str and suite in recipe, "unknown training suite")
+    need(
+        type(weights) is dict
+        and weights.keys() == recipe.keys()
+        and all(type(v) in (int, float) and v == recipe[k] for k, v in weights.items()),
+        "unexpected suite weights",
+    )
+    weight = recipe[suite]
+    control = world32_loss(
+        scores, sampled_q, advantage, generated_tokens=generated_tokens
+    )
+
+    # Use the loss dtype for the clamp comparison, including rounded ties.
+    chosen = scores[:, 0].detach()
+    ratio = (chosen - sampled_q.detach().to(chosen)).mean().exp()
+    clipped = ratio.clamp(0.985, 1.0004)
+    outside = bool(ratio != clipped)
+    active = outside and bool(ratio * advantage > clipped * advantage)
+    slope = 0.0 if active else float(control.detach()) / generated_tokens
+    if outside and bool(ratio * advantage == clipped * advantage):
+        # minimum shares the derivative at a tie. The clamped branch is flat here.
+        slope *= 0.5
+
+    # For a chosen probability p, the other probabilities sum to 1-p.
+    # Their squared sum lies between zero and (1-p)^2.
+    lower = slope * slope * float(chosen.double().expm1().square().sum())
+    need(math.isfinite(2 * lower), "nonfinite gradient bound")
+    weighted = lower * weight**2
+    return control * weight, dict(
+        suite=suite,
+        weight=weight,
+        clipped_surrogate_active=active,
+        unweighted_logit_gradient_sq=(lower, 2 * lower),
+        logit_gradient_sq=(weighted, 2 * weighted),
+    )

@@ -12,6 +12,14 @@ Use `original_head` to check publisher receipts and generated spans against the 
 
 `cluster.efe_pear_gspo_packing.packing(lengths)` returns a permutation of all 512 input ordinals. Each consecutive 32 entries form a synchronous batch on four eight-rank hosts. The fallback rebalances host charges and accepts a clustered order only if it improves total synchronized lengths without increasing individual batch maxima or the peak host charge. The 1,152 GiB planning bound needs separate physical memory verification before use.
 
+### Previewing suite weights
+
+Call `suite_loss_preview` in the sequence module with the same score matrix, sampling probabilities, advantage and generated length as `world32_loss`. Add the independently verified training `suite`, the complete `weights` mapping and `preview=True`. The default returns `None`. This preview accepts only `libero-pear-standard` at 1 and `procedural_reasoning` at 0.25. Authenticate the training split and recipe separately.
+
+The preview multiplies the complete episode loss once after clipping. The original mean reduction across 32 ranks and denominator of 512 episodes remain in place. For 448 standard and 64 reasoning episodes with unit advantage and ratio, the cohort loss is `-(448 + 64 × 0.25) / 512`. The original objective is unchanged.
+
+The second return value reports the weight, active clipping and lower and upper bounds on the squared norm of the episode’s logit gradient before rank averaging. The bounds assume full-vocabulary normalization and distinct logits per position. They scale with the square of the weight and describe neither a model parameter gradient nor a training result. See the synthetic examples in `test_pear_gspo_sequence.py`.
+
 ### Comparing a rejected planning limit with a proposed limit
 
 Use `cluster.efe_pear_gspo_packing.compare_limits(lengths, order, lower_limit=low, proposed_limit=high, reserve=extra, sampled_free=free, preview=True)` with complete lengths and an independently verified permutation. Supply positive byte counts and one effective free-memory sample for each of the four hosts. The default result is `None`.

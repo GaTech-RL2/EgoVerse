@@ -913,3 +913,113 @@ def test_startup_rechecks_matching_edits_to_all_charge_vectors(delta):
         packet["plan"][name][61] += delta
     with pytest.raises(ValueError, match="charge"):
         p.audit_packing_projection(**packet, preview=True)
+
+
+def suite_options(suite="libero-pear-standard"):
+    return dict(
+        suite=suite,
+        weights={"libero-pear-standard": 1.0, "procedural_reasoning": 0.25},
+    )
+
+
+def test_suite_loss_preview_requires_explicit_selection():
+    assert (
+        g.suite_loss_preview(
+            None, None, None, generated_tokens=None, suite=None, weights=None
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="preview"):
+        g.suite_loss_preview(
+            None, None, None, generated_tokens=None, preview=1, **suite_options()
+        )
+
+
+@pytest.mark.parametrize(
+    "suite", [None, False, 2, "", "unseen", ["procedural_reasoning"]]
+)
+def test_suite_loss_preview_rejects_unknown_suites(suite):
+    with pytest.raises(ValueError, match="suite"):
+        g.suite_loss_preview(
+            None, None, None, generated_tokens=1, preview=True, **suite_options(suite)
+        )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda w: w.pop("procedural_reasoning"),
+        lambda w: w.update(extra=0.25),
+        lambda w: w.update(procedural_reasoning=1),
+        lambda w: w.update({"libero-pear-standard": True}),
+    ],
+)
+def test_suite_loss_preview_binds_both_weights(change):
+    opts = suite_options()
+    change(opts["weights"])
+    with pytest.raises(ValueError, match="weights"):
+        g.suite_loss_preview(None, None, None, generated_tokens=1, preview=True, **opts)
+
+
+@pytest.mark.parametrize(
+    "suite,factor", [("procedural_reasoning", 0.25), ("libero-pear-standard", 1.0)]
+)
+@pytest.mark.parametrize("length", [1, 7, 513])
+@pytest.mark.parametrize("advantage", [-0.75, 0.0, 1.5])
+@pytest.mark.parametrize("ratio", [0.96, 0.999, 1.005])
+def test_suite_loss_preview_scales_the_complete_logit_gradient(
+    suite, factor, length, advantage, ratio
+):
+    torch = pytest.importorskip("torch")
+    logits = (
+        torch.arange(length * 3, dtype=torch.float64)
+        .reshape(length, 3)
+        .sin()
+        .requires_grad_()
+    )
+    chosen = logits.log_softmax(dim=1)[:, 0]
+    sampler = chosen.detach() - math.log(ratio)
+    if length > 1:
+        sampler[0] += 0.2
+        sampler[-1] -= 0.2
+    scores = chosen.unsqueeze(1).expand(length, 129)
+    original = g.world32_loss(scores, sampler, advantage, generated_tokens=length)
+    weighted, report = g.suite_loss_preview(
+        scores,
+        sampler,
+        advantage,
+        generated_tokens=length,
+        preview=True,
+        **suite_options(suite),
+    )
+    assert torch.equal(weighted, original * factor)
+    (grad,) = torch.autograd.grad(weighted, logits, retain_graph=True)
+    (control,) = torch.autograd.grad(original, logits)
+    assert torch.equal(grad, control * factor)
+    assert report["suite"] == suite and report["weight"] == factor
+    expected = (advantage > 0 and ratio > 1.0004) or (advantage < 0 and ratio < 0.985)
+    assert report["clipped_surrogate_active"] is expected
+    bounds = report["logit_gradient_sq"]
+    assert bounds == tuple(
+        factor**2 * x for x in report["unweighted_logit_gradient_sq"]
+    )
+    assert bounds[0] <= grad.square().sum().item() <= bounds[1]
+
+
+def test_suite_loss_preview_preserves_the_episode_denominator():
+    torch = pytest.importorskip("torch")
+    score = torch.tensor([-2.0], requires_grad=True)
+    batch = []
+    for suite in ["procedural_reasoning"] * 64 + ["libero-pear-standard"] * 448:
+        value, _ = g.suite_loss_preview(
+            score.expand(1, 129),
+            score.detach(),
+            1.0,
+            generated_tokens=1,
+            preview=True,
+            **suite_options(suite),
+        )
+        batch.append(value)
+    total = torch.stack(batch).reshape(16, 32).mean(dim=1).sum()
+    assert total.item() == -(64 / 4 + 448) / 512
+    assert torch.autograd.grad(total, score)[0].item() == total.item()
