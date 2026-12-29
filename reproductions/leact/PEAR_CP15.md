@@ -170,6 +170,14 @@ Use a terminal observation awaiting verification and a separately verified publi
 
 The default returns `None`. The preview returns only `"evidence_consistent"` on a match. It grants no authority and cannot turn an observation or a marker into a publication.
 
+### Checking a saved cohort against independent storage evidence
+
+Use `tracking.pear_checkpoint_ingestion.compare_published_storage(terminal, output, receipt, storage, expected=bindings, preview=True, **args)` with the inputs to `recovered_publication` above. Include the saved journal ID in `output["next_journal"]`. See `storage_example()` in the checkpoint ingestion tests for the normalized fields.
+
+Authenticate the publication, storage read and expected values separately. Bind the service identity, journal ID, cohort digest and generated token count. Supply the expected episode IDs in order, the predecessor IDs and the complete prior episode roster. The storage record must report a stable, read-only observation with zero optimizer calls. It must match the published group counts, all 512 distinct episode IDs in order, the predecessor set and the historical draw count. A zero overlap report still fails if a prior ID appears in the new cohort.
+
+The default returns `None`. A successful preview returns only `"storage_consistent"`. It cannot establish that the caller supplied complete history, check live storage or authorize a learner.
+
 ### Comparing registration with the last collection observation
 
 Use `tracking.pear_checkpoint_ingestion.compare_retained_observations(queue, observations, index=index, expected=expected, preview=True)` to check a saved queue around a refresh. The default returns `None`. The example in `retention_packet()` in the checkpoint ingestion tests uses synthetic data.

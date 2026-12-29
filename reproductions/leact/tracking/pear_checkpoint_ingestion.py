@@ -274,6 +274,101 @@ def recovered_publication(
     return "evidence_consistent"
 
 
+def compare_published_storage(
+    terminal,
+    output,
+    receipt,
+    storage,
+    *,
+    expected,
+    update,
+    previous_cohort_sha256,
+    preview=False,
+):
+    """Compare a recovered publication with a separately authenticated storage read."""
+    need(type(preview) is bool, "literal preview flag")
+    if not preview:
+        return None
+    need(
+        type(receipt) is bytes
+        and type(update) is str
+        and update.strip()
+        and type(previous_cohort_sha256) is str
+        and re.fullmatch("[0-9a-f]{64}", previous_cohort_sha256),
+        "expected original receipt, update and prior cohort digest",
+    )
+    recovered_publication(
+        terminal,
+        output,
+        receipt,
+        update=update,
+        previous_cohort_sha256=previous_cohort_sha256,
+        preview=True,
+    )
+    proof = output["verified_512"]
+    need(
+        isinstance(storage, dict)
+        and isinstance(expected, dict)
+        and storage.get("read_only") is storage.get("stable") is True
+        and all(
+            type(r.get("optimizer_calls")) is int and r["optimizer_calls"] == 0
+            for r in (proof, storage)
+        ),
+        "expected a stable read without optimizer calls",
+    )
+    need(
+        all(
+            type(expected.get(k)) is str
+            and expected[k].strip()
+            and storage.get(k) == expected[k]
+            for k in ("identity", "journal", "cohort_sha256")
+        )
+        and output.get("next_journal") == expected["journal"]
+        and re.fullmatch("[0-9a-f]{64}", expected["cohort_sha256"])
+        and proof["cohort"]["sha256"] == expected["cohort_sha256"],
+        "different service, journal or cohort",
+    )
+    need(
+        type(proof["episodes"]) is int
+        and all(
+            type(row.get("tokens")) is int and row["tokens"] == proof["tokens"]
+            for row in (storage, expected)
+        )
+        and all(
+            row.get("groups") == TARGETS
+            and all(type(n) is int for n in row["groups"].values())
+            for row in (storage, proof)
+        ),
+        "different episode, group or token counts",
+    )
+
+    def ids(row, key):
+        values = row.get(key)
+        need(
+            isinstance(values, list)
+            and values
+            and all(type(uid) is str and uid.strip() for uid in values)
+            and len(values) == len(set(values)),
+            "missing or repeated ID",
+        )
+        return values
+
+    order = ids(storage, "order")
+    history = ids(expected, "prior_episode_ids")
+    need(
+        len(order) == proof["episodes"]
+        and order == expected.get("order")
+        and set(ids(storage, "predecessors")) == set(ids(expected, "predecessors"))
+        and type(storage.get("historical_draws")) is int
+        and storage["historical_draws"] == len(history)
+        and type(storage.get("overlap")) is int
+        and storage["overlap"] == 0
+        and set(history).isdisjoint(order),
+        "changed episode order, predecessors or historical overlap",
+    )
+    return "storage_consistent"
+
+
 def slim(r):
     return {k: r[k] for k in ("sha256", "uri", "bytes")}
 

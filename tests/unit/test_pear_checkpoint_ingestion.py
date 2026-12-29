@@ -508,6 +508,144 @@ def test_recovered_publication_preserves_receipt_field_types():
         intake.recovered_publication(terminal, output, receipt, preview=True, **args)
 
 
+def storage_example():
+    terminal, output, args = recovery_example()
+    output["next_journal"] = "next"
+    expected = dict(
+        identity="service",
+        journal="next",
+        cohort_sha256=sha(b"new"),
+        tokens=2048,
+        order=[f"draw-{i}" for i in range(512)],
+        predecessors=["first", "second"],
+        prior_episode_ids=["old-a", "old-b", "old-c"],
+    )
+    storage = deepcopy(expected)
+    history = storage.pop("prior_episode_ids")
+    storage.update(
+        read_only=True,
+        stable=True,
+        optimizer_calls=0,
+        groups=dict(intake.TARGETS),
+        historical_draws=len(history),
+        overlap=0,
+    )
+    return dict(
+        terminal=terminal,
+        output=output,
+        receipt=seal_proof(output),
+        storage=storage,
+        expected=expected,
+        **args,
+    )
+
+
+def test_published_storage_is_only_a_comparison():
+    packet = storage_example()
+    packet["storage"]["predecessors"].reverse()
+    saved = deepcopy(packet)
+    assert (
+        intake.compare_published_storage(
+            None,
+            None,
+            None,
+            None,
+            expected=None,
+            update=None,
+            previous_cohort_sha256=None,
+        )
+        is None
+    )
+    with pytest.raises(ValueError):
+        intake.compare_published_storage(**packet, preview=1)
+    assert (
+        intake.compare_published_storage(**packet, preview=True) == "storage_consistent"
+    )
+    assert packet == saved
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(identity="other"),
+        dict(journal="other"),
+        dict(cohort_sha256="c" * 64),
+        dict(read_only=1),
+        dict(stable=False),
+        dict(optimizer_calls=1),
+        dict(optimizer_calls=False),
+        dict(tokens=1024),
+        dict(tokens=2048.0),
+        dict(groups={}),
+        dict(groups={**intake.TARGETS, "procedural_reasoning": 8.0}),
+        dict(overlap=1),
+        dict(overlap=False),
+        dict(historical_draws=2),
+        dict(predecessors=["first", "first"]),
+        dict(predecessors=["first", "other"]),
+    ],
+)
+def test_published_storage_rejects_inconsistent_observations(change):
+    packet = storage_example()
+    packet["storage"].update(change)
+    with pytest.raises(ValueError):
+        intake.compare_published_storage(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p.update(previous_cohort_sha256=None),
+        lambda p: p.update(update=""),
+        lambda p: p["storage"]["order"].reverse(),
+        lambda p: p["expected"]["order"].pop(),
+        lambda p: p["expected"]["prior_episode_ids"].append("old-c"),
+        lambda p: p["expected"].update(prior_episode_ids=["draw-1", "old-b", "old-c"]),
+        lambda p: p["expected"].pop("tokens"),
+        lambda p: p["output"].update(next_journal="other"),
+        lambda p: p["terminal"].update(retry=True),
+        lambda p: p.update(receipt=p["receipt"] + b" "),
+    ],
+)
+def test_published_storage_rechecks_bindings_and_original_proof(change):
+    packet = storage_example()
+    change(packet)
+    with pytest.raises(ValueError):
+        intake.compare_published_storage(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("order", ["draw"] * 512),
+        ("order", [""] + [f"draw-{i}" for i in range(511)]),
+        ("order", [f"draw-{i}" for i in range(511)]),
+        ("predecessors", ["same", "same"]),
+        ("predecessors", []),
+        ("journal", "different"),
+        ("cohort_sha256", "a" * 64),
+        ("tokens", 512),
+    ],
+)
+def test_published_storage_rejects_joint_errors(field, value):
+    packet = storage_example()
+    for key in ("storage", "expected"):
+        packet[key][field] = value
+    with pytest.raises(ValueError):
+        intake.compare_published_storage(**packet, preview=True)
+
+
+@pytest.mark.parametrize("key,wrong", [("episodes", 512.0), ("optimizer_calls", False)])
+def test_published_storage_rejects_noninteger_counts_even_after_resealing(key, wrong):
+    packet = storage_example()
+    proof = packet["output"]["verified_512"]
+    del proof["receipt"]
+    proof[key] = wrong
+    packet["receipt"] = seal_proof(packet["output"])
+    with pytest.raises(ValueError):
+        intake.compare_published_storage(**packet, preview=True)
+
+
 def retention_packet(state="ahead"):
     prefix = [
         dict(step=i, checkpoint=sha(f"checkpoint {i}".encode())) for i in range(17)
