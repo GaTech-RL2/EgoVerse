@@ -639,6 +639,84 @@ def compare_interrupted_draw(outcome, wire, close, *, verified, preview=False):
     return {"consistent": True}
 
 
+def draw_closure_counts(
+    episode_ids, closes, interruptions, *, interrupted_ids, preview=False
+):
+    """Reconcile trusted rosters with saved interruptions, without assigning grades."""
+    need(type(preview) is bool, "literal preview flag")
+    if not preview:
+        return None
+
+    def roster(ids):
+        need(
+            isinstance(ids, (list, tuple))
+            and all(type(uid) is str and uid.strip() for uid in ids)
+            and len(ids) == len(set(ids)),
+            "invalid or repeated draw",
+        )
+        return set(ids)
+
+    draws, expected = roster(episode_ids), roster(interrupted_ids)
+    need(
+        draws
+        and expected <= draws
+        and isinstance(closes, (list, tuple))
+        and isinstance(interruptions, (list, tuple)),
+        "missing roster or unexpected interruption",
+    )
+    closed = {}
+    for row in closes:
+        need(
+            type(row) is dict
+            and row.keys() == {"episode_id", "close_sha256"}
+            and type(row["episode_id"]) is str
+            and row["episode_id"] in draws
+            and row["episode_id"] not in closed
+            and type(row["close_sha256"]) is str
+            and re.fullmatch("[0-9a-f]{64}", row["close_sha256"]),
+            "invalid or repeated close",
+        )
+        closed[row["episode_id"]] = row["close_sha256"]
+    need(len(set(closed.values())) == len(closed), "reused close digest")
+
+    seen, positions, absent = set(), set(), set()
+    for packet in interruptions:
+        need(
+            type(packet) is dict
+            and packet.keys() == {"outcome", "wire", "close", "verified"},
+            "expected an interruption packet",
+        )
+        compare_interrupted_draw(**packet, preview=True)
+        facts = packet["verified"]
+        uid = facts["episode_id"]
+        position = facts["group_uid"], facts["sample_index"]
+        need(
+            uid in expected and uid not in seen and position not in positions,
+            "unexpected or repeated interruption",
+        )
+        seen.add(uid)
+        positions.add(position)
+        if facts["worker_claim"] == "verified_absent":
+            absent.add(uid)
+        else:
+            need(
+                closed.get(uid) == facts["close_sha256"], "unmatched interrupted close"
+            )
+
+    need(
+        seen == expected
+        and absent.isdisjoint(closed)
+        and closed.keys() | absent == draws,
+        "missing or conflicting draw evidence",
+    )
+    return dict(
+        distinct_draws=len(draws),
+        native_closes=len(closed),
+        interrupted_ungraded_closes=len(seen) - len(absent),
+        verified_unclaimed=len(absent),
+    )
+
+
 def settlement(
     before,
     after,

@@ -246,6 +246,14 @@ Use `worker_claim="verified_absent"` only with independent proof that no worker 
 
 The default returns `None`. A successful preview returns only `{"consistent": True}`. It cannot establish what happened at a worker, settle a draw or authorize a release. Grades, success rates and group eligibility stay unchanged.
 
+### Counting draws and native closes
+
+Call `tracking.pear_training_sr.draw_closure_counts(episode_ids, closes, interruptions, interrupted_ids=ids, preview=True)` on one saved population. Authenticate the original episode IDs, complete list of interrupted IDs and native close roster independently. Each close record supplies exactly `episode_id` and `close_sha256`. Include every confirmed native close, even one without a grade. Supply one packet per interrupted ID using the four inputs to `compare_interrupted_draw` above.
+
+In `closure_example()` in `tests/unit/test_pear_training_sr.py`, one ordinary close, one interrupted ungraded close and one verified absence give **three draws and two native closes**. Only an explicit, independently verified absence accounts for a draw without a close. Missing or conflicting evidence raises `ValueError`.
+
+The default returns `None`. The preview checks consistency and counts draws, native closes, interrupted ungraded closes and verified absences. The caller verifies that the rosters are complete and authentic. These counts do not determine grades, eligibility, settlement or release.
+
 ### Finishing outstanding groups without replacement
 
 Use `tracking.pear_training_sr.settlement(before, after, rejection=record, prior_episode_ids=ids, prior_ids_sha256=digest, preview=True)` for the case where every pending group finishes in dispatch order and one draw has an unresolved request. Authenticate the two captures, assignments, prior IDs and digest as above. Independently verify the native close and rejection evidence. Supply the rejected draw’s `group_uid`, `episode_id`, `sample_index`, `uncertain_requests`, `filter_disposition` and `finish_disposition` in `record`. See `settlement_example()` in `tests/unit/test_pear_training_sr.py` for synthetic inputs.

@@ -645,6 +645,104 @@ def test_verified_absence_still_needs_consistent_independent_facts(change):
         sr.compare_interrupted_draw(**packet, preview=True)
 
 
+def closure_example():
+    claimed = interrupted_draw()
+    absent = interrupted_draw("verified_absent")
+    draw = json.loads(absent["outcome"])
+    draw.update(episode_id="absent", sample_index=2)
+    absent["outcome"] = json.dumps(draw).encode()
+    absent["verified"].update(
+        episode_id="absent",
+        sample_index=2,
+        outcome_sha256=sha256(absent["outcome"]).hexdigest(),
+    )
+    return dict(
+        episode_ids=["ordinary", "draw", "absent"],
+        closes=[
+            dict(episode_id="draw", close_sha256=claimed["verified"]["close_sha256"]),
+            dict(episode_id="ordinary", close_sha256="b" * 64),
+        ],
+        interrupted_ids=["draw", "absent"],
+        interruptions=[absent, claimed],
+    )
+
+
+def test_draw_closure_counts_separate_closes_from_draws():
+    assert sr.draw_closure_counts(None, None, None, interrupted_ids=None) is None
+    inputs = closure_example()
+    saved = deepcopy(inputs)
+    assert sr.draw_closure_counts(**inputs, preview=True) == dict(
+        distinct_draws=3,
+        native_closes=2,
+        interrupted_ungraded_closes=1,
+        verified_unclaimed=1,
+    )
+    assert inputs == saved
+    with pytest.raises(ValueError):
+        sr.draw_closure_counts(**inputs, preview=1)
+
+
+def test_absent_draw_can_have_an_open_record_but_no_close():
+    packet = closure_example()["interruptions"][0]
+    for ledger in (True, False):
+        packet["verified"]["ledger"] = ledger
+        assert sr.draw_closure_counts(
+            ["absent"], [], [packet], interrupted_ids=["absent"], preview=True
+        ) == dict(
+            distinct_draws=1,
+            native_closes=0,
+            interrupted_ungraded_closes=0,
+            verified_unclaimed=1,
+        )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda x: x["episode_ids"].append("draw"),
+        lambda x: x["episode_ids"].append("missing"),
+        lambda x: x["episode_ids"].remove("absent"),
+        lambda x: x["interrupted_ids"].append("absent"),
+        lambda x: x["interrupted_ids"].remove("draw"),
+        lambda x: x["interrupted_ids"].append("ordinary"),
+        lambda x: x["interruptions"].pop(0),
+        lambda x: x["interruptions"].pop(1),
+        lambda x: x["interruptions"].append(x["interruptions"][0]),
+        lambda x: x["interruptions"][1].update(preview=False),
+        lambda x: x["interruptions"][0]["verified"].pop("worker_claim"),
+        lambda x: x["interruptions"][1]["verified"].update(released=True),
+        lambda x: x["interruptions"][1].update(close=None),
+        lambda x: x["closes"].append(x["closes"][0]),
+        lambda x: x["closes"].append(dict(episode_id="absent", close_sha256="a" * 64)),
+        lambda x: x["closes"].pop(0),
+        lambda x: x["closes"].pop(1),
+        lambda x: x["closes"][1].update(episode_id="other"),
+        lambda x: x["closes"][0].update(close_sha256="a" * 64),
+        lambda x: x["closes"][1].update(close_sha256=x["closes"][0]["close_sha256"]),
+        lambda x: x["closes"][1].update(close_sha256="invalid"),
+    ],
+)
+def test_draw_closure_counts_reject_inconsistent_rosters(change):
+    inputs = closure_example()
+    change(inputs)
+    with pytest.raises(ValueError):
+        sr.draw_closure_counts(**inputs, preview=True)
+
+
+def test_draw_closure_counts_reject_reused_position_across_distinct_ids():
+    inputs = closure_example()
+    packet = inputs["interruptions"][0]
+    row = json.loads(packet["outcome"])
+    row["sample_index"] = 1
+    packet["outcome"] = json.dumps(row).encode()
+    packet["verified"].update(
+        sample_index=1, outcome_sha256=sha256(packet["outcome"]).hexdigest()
+    )
+    assert sr.compare_interrupted_draw(**packet, preview=True) == {"consistent": True}
+    with pytest.raises(ValueError, match="repeated interruption"):
+        sr.draw_closure_counts(**inputs, preview=True)
+
+
 def test_settlement_preview_keeps_ungraded_draws():
     before, after, options = settlement_example()
     saved = deepcopy((before, after, options))
