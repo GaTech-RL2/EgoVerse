@@ -178,6 +178,14 @@ Authenticate the publication, storage read and expected values separately. Bind 
 
 The default returns `None`. A successful preview returns only `"storage_consistent"`. It cannot establish that the caller supplied complete history, check live storage or authorize a learner.
 
+### Checking selected histories by suite
+
+Call `tracking.pear_checkpoint_ingestion.compare_selected_histories(history=history, preview=True, **packet)` with the storage comparison inputs above. Add `expected["selected"]` from an independently verified roster mapping each episode ID to its suite and binary outcome. Supply the authenticated read-only history rows in publication order and the saved totals for both suites. See `selected_history_example()` in the checkpoint ingestion tests for synthetic data.
+
+A preview checks each episode's identity, suite, outcome and token bounds. It recomputes episode counts, successes, input tokens and generated tokens for each suite and compares the generated total with the publication. Successes describe only the filtered cohort. They cannot establish a training trend or held-out performance.
+
+The default returns `None`. A match returns only `"selected_histories_consistent"`. This check reads no live data and grants no authority.
+
 ### Comparing registration with the last collection observation
 
 Use `tracking.pear_checkpoint_ingestion.compare_retained_observations(queue, observations, index=index, expected=expected, preview=True)` to check a saved queue around a refresh. The default returns `None`. The example in `retention_packet()` in the checkpoint ingestion tests uses synthetic data.

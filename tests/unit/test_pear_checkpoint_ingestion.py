@@ -646,6 +646,144 @@ def test_published_storage_rejects_noninteger_counts_even_after_resealing(key, w
         intake.compare_published_storage(**packet, preview=True)
 
 
+def selected_history_example():
+    packet = storage_example()
+    expected = packet["expected"]
+    selected = expected["selected"] = {}
+    rows = []
+    for uid, suite in zip(
+        expected["order"],
+        (s for s, n in intake.TARGETS.items() for _ in range(8 * n)),
+        strict=True,
+    ):
+        selected[uid] = dict(suite=suite, success=len(rows) % 2)
+        rows.append(dict(episode_id=uid, inputs=7, generated=4, **selected[uid]))
+    history = dict(
+        identity=expected["identity"],
+        journal=expected["journal"],
+        cohort_sha256=expected["cohort_sha256"],
+        read_only=True,
+        model_calls=0,
+        optimizer_calls=0,
+        tokens=expected["tokens"],
+        rows=rows,
+        by_suite={
+            s: dict(episodes=8 * n, successes=4 * n, inputs=56 * n, generated=32 * n)
+            for s, n in intake.TARGETS.items()
+        },
+    )
+    return dict(history=history, **packet)
+
+
+def test_selected_histories_are_an_opt_in_comparison():
+    packet = selected_history_example()
+    history = packet["history"]
+    first = history["rows"][0]
+    first["inputs"] = 256000
+    history["by_suite"][first["suite"]]["inputs"] += first["inputs"] - 7
+    saved = deepcopy(packet)
+    assert intake.compare_selected_histories(**dict(packet, history=None)) is None
+    with pytest.raises(ValueError):
+        intake.compare_selected_histories(**packet, preview=1)
+    assert (
+        intake.compare_selected_histories(**packet, preview=True)
+        == "selected_histories_consistent"
+    )
+    assert packet == saved
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p["storage"].update(stable=False),
+        lambda p: p["history"].update(read_only=1),
+        lambda p: p["history"].update(tokens=1),
+        lambda p: p["history"].update(model_calls=False),
+        lambda p: p["history"].update(optimizer_calls=1),
+        lambda p: p["history"].update(journal="other"),
+        lambda p: p["history"].update(identity="other"),
+        lambda p: p["history"].update(cohort_sha256=sha(b"other")),
+        lambda p: p["history"]["rows"].reverse(),
+        lambda p: p["history"]["rows"].pop(),
+        lambda p: p["expected"]["selected"].pop("draw-1"),
+        lambda p: p["expected"]["selected"]["draw-1"].update(success=True),
+        lambda p: p["history"]["by_suite"].popitem(),
+        lambda p: p["history"]["by_suite"].update(extra={}),
+    ],
+)
+def test_selected_histories_require_complete_bound_evidence(change):
+    packet = selected_history_example()
+    change(packet)
+    with pytest.raises(ValueError):
+        intake.compare_selected_histories(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(episode_id="draw-1"),
+        dict(inputs=7.0),
+        dict(generated=4.0),
+        dict(success=False),
+        dict(inputs=256001),
+        dict(generated=0),
+        dict(generated=8),
+        dict(success=2),
+        dict(suite="other"),
+    ],
+)
+def test_selected_histories_reject_bad_rows(change):
+    packet = selected_history_example()
+    packet["history"]["rows"][0].update(change)
+    with pytest.raises(ValueError):
+        intake.compare_selected_histories(**packet, preview=True)
+
+
+@pytest.mark.parametrize("field", ["episodes", "successes", "inputs", "generated"])
+def test_selected_histories_recheck_each_suite_even_if_totals_match(field):
+    packet = selected_history_example()
+    first, second = packet["history"]["by_suite"].values()
+    first[field] += 1
+    second[field] -= 1
+    with pytest.raises(ValueError):
+        intake.compare_selected_histories(**packet, preview=True)
+    first[field] -= 1.0
+    second[field] += 1
+    with pytest.raises(ValueError):
+        intake.compare_selected_histories(**packet, preview=True)
+
+
+@pytest.mark.parametrize("field,index", [("success", 1), ("suite", -2)])
+def test_selected_histories_reject_balanced_substitutions(field, index):
+    packet = selected_history_example()
+    rows = packet["history"]["rows"]
+    rows[0][field], rows[index][field] = rows[index][field], rows[0][field]
+    with pytest.raises(ValueError):
+        intake.compare_selected_histories(**packet, preview=True)
+
+
+def test_selected_histories_recheck_the_partition_when_all_copies_agree():
+    packet = selected_history_example()
+    history = packet["history"]
+    left, right = history["by_suite"]
+    row = history["rows"][0]
+    row["suite"] = packet["expected"]["selected"][row["episode_id"]]["suite"] = right
+    for field, amount in dict(episodes=1, inputs=7, generated=4).items():
+        history["by_suite"][left][field] -= amount
+        history["by_suite"][right][field] += amount
+    with pytest.raises(ValueError):
+        intake.compare_selected_histories(**packet, preview=True)
+
+
+def test_selected_histories_recheck_the_published_token_count():
+    packet = selected_history_example()
+    row = packet["history"]["rows"][0]
+    row["generated"] += 1
+    packet["history"]["by_suite"][row["suite"]]["generated"] += 1
+    with pytest.raises(ValueError):
+        intake.compare_selected_histories(**packet, preview=True)
+
+
 def retention_packet(state="ahead"):
     prefix = [
         dict(step=i, checkpoint=sha(f"checkpoint {i}".encode())) for i in range(17)

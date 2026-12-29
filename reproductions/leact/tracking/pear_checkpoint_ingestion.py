@@ -369,6 +369,96 @@ def compare_published_storage(
     return "storage_consistent"
 
 
+def compare_selected_histories(
+    terminal,
+    output,
+    receipt,
+    storage,
+    history,
+    *,
+    expected,
+    update,
+    previous_cohort_sha256,
+    preview=False,
+):
+    """Check per-suite totals for the filtered cohort against original selected draws."""
+    need(type(preview) is bool, "literal preview flag")
+    if not preview:
+        return None
+    compare_published_storage(
+        terminal,
+        output,
+        receipt,
+        storage,
+        expected=expected,
+        update=update,
+        previous_cohort_sha256=previous_cohort_sha256,
+        preview=True,
+    )
+    need(
+        isinstance(history, dict)
+        and history.get("read_only") is True
+        and type(history.get("tokens")) is int
+        and history["tokens"] == expected["tokens"]
+        and all(
+            type(history.get(k)) is int and history[k] == 0
+            for k in ("model_calls", "optimizer_calls")
+        )
+        and all(
+            history.get(k) == expected[k]
+            for k in ("identity", "journal", "cohort_sha256")
+        ),
+        "different or active history observation",
+    )
+    order = storage["order"]
+    selected, rows = expected.get("selected"), history.get("rows")
+    need(
+        isinstance(selected, dict)
+        and selected.keys() == set(order)
+        and isinstance(rows, list)
+        and len(rows) == len(order),
+        "incomplete selected histories",
+    )
+    totals = {
+        suite: dict(episodes=0, successes=0, inputs=0, generated=0) for suite in TARGETS
+    }
+    for uid, row in zip(order, rows, strict=True):
+        original = selected[uid]
+        need(
+            isinstance(row, dict)
+            and row.get("episode_id") == uid
+            and isinstance(original, dict),
+            "missing or reordered history",
+        )
+        suite, success = row.get("suite"), row.get("success")
+        inputs, generated = row.get("inputs"), row.get("generated")
+        need(
+            type(suite) is str
+            and suite in totals
+            and suite == original.get("suite")
+            and type(success) is type(original.get("success")) is int
+            and success in (0, 1)
+            and success == original["success"]
+            and type(inputs) is type(generated) is int
+            and 0 < generated <= inputs <= 256000,
+            "different selected draw or invalid token counts",
+        )
+        total = totals[suite]
+        total["episodes"] += 1
+        total["successes"] += success
+        total["inputs"] += inputs
+        total["generated"] += generated
+    saved = history.get("by_suite")
+    need(
+        all(totals[s]["episodes"] == 8 * n for s, n in TARGETS.items())
+        and sum(t["generated"] for t in totals.values()) == expected["tokens"]
+        and saved == totals
+        and all(type(n) is int for t in saved.values() for n in t.values()),
+        "different suite totals or published token count",
+    )
+    return "selected_histories_consistent"
+
+
 def slim(r):
     return {k: r[k] for k in ("sha256", "uri", "bytes")}
 
