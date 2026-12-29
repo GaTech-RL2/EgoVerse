@@ -519,6 +519,126 @@ def open_ledger_membership(
     )
 
 
+def compare_interrupted_draw(outcome, wire, close, *, verified, preview=False):
+    """Compare saved bytes with independently verified facts about one draw."""
+    need(type(preview) is bool, "literal preview flag")
+    if not preview:
+        return None
+
+    def unique(pairs):
+        value = dict(pairs)
+        need(len(value) == len(pairs), "duplicate receipt field")
+        return value
+
+    def read(raw, digest):
+        need(
+            type(raw) is bytes
+            and type(digest) is str
+            and sha256(raw).hexdigest() == digest,
+            "receipt changed",
+        )
+        value = json.loads(raw, object_pairs_hook=unique)
+        need(type(value) is dict, "expected a receipt")
+        json.dumps(value, allow_nan=False)
+        return value
+
+    # A ledger entry alone says nothing about a worker claim.
+    fields = {
+        "group_uid",
+        "episode_id",
+        "sample_index",
+        "worker_claim",
+        "ledger",
+        "released",
+        "rejected",
+        "outcome_sha256",
+        "wire_sha256",
+        "close_sha256",
+    }
+    need(type(verified) is dict, "expected verified observations")
+    claim = verified.get("worker_claim")
+    if claim == "verified_absent":
+        fields.update(("deadline", "observed"))
+    need(
+        verified.keys() == fields
+        and type(claim) is str
+        and claim in ("confirmed", "verified_absent")
+        and type(verified["ledger"]) is bool
+        and verified["released"] is verified["rejected"] is False,
+        "missing or conflicting worker observations",
+    )
+    draw = read(outcome, verified["outcome_sha256"])
+    requests = read(wire, verified["wire_sha256"])
+    ref = draw.get("wire_reference")
+    need(
+        all(
+            type(draw.get(k)) is str and draw[k].strip() and draw[k] == verified[k]
+            for k in ("episode_id", "group_uid")
+        )
+        and type(draw.get("sample_index")) is type(verified["sample_index"]) is int
+        and 0 <= draw["sample_index"] == verified["sample_index"] < 8
+        and type(draw.get("group_size")) is int
+        and draw["group_size"] == 8
+        and draw.get("native_open_invoked") is True
+        and draw.get("uncertain_requests") == requests.get("uncertain_requests") == []
+        and isinstance(ref, dict)
+        and ref.get("sha256") == verified["wire_sha256"]
+        and all(draw.get(k, False) is False for k in ("released", "rejected"))
+        and draw.keys().isdisjoint(
+            {
+                "status",
+                "native_reward",
+                "native_final_grade",
+                "native_close_completed",
+                "native_close_reference",
+                "native_slot_released",
+            }
+        ),
+        "changed or completed draw",
+    )
+    if claim == "verified_absent":
+        need(
+            close is verified["close_sha256"] is None
+            and number(verified["deadline"])
+            and number(verified["observed"])
+            and verified["deadline"] < verified["observed"]
+            and all(
+                type(draw.get(k)) is int and draw[k] == 0
+                for k in ("model_turns", "generated_tokens")
+            ),
+            "conflicting evidence for an unclaimed draw",
+        )
+    else:
+        receipt = read(close, verified["close_sha256"])
+        need(
+            verified["ledger"]
+            and receipt.get("file_rpc_uid") == draw["episode_id"]
+            and type(receipt.get("sample_index")) is int
+            and receipt["sample_index"] == draw["sample_index"]
+            and type(receipt.get("group_size")) is int
+            and receipt["group_size"] == draw["group_size"]
+            and all(
+                type(draw.get(k)) is str
+                and draw[k].strip()
+                and draw[k] == receipt.get(k)
+                for k in (
+                    "group_uid",
+                    "config_id",
+                    "scene_sha256",
+                    "policy_snapshot_sha256",
+                )
+            )
+            and receipt.get("native_close_completed") is True
+            and receipt.get("native_final_grade", False) is None
+            and receipt.get("native_reward") is None
+            and receipt.get("native_slot_released", False) is False
+            and all(receipt.get(k, False) is False for k in ("released", "rejected"))
+            and receipt.get("unresolved_sessions") == [],
+            "conflicting evidence for a claimed draw",
+        )
+    return {"consistent": True}
+
+
 def settlement(
     before,
     after,

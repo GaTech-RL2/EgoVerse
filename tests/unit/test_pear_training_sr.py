@@ -468,6 +468,183 @@ def test_open_ledger_membership_rechecks_even_pinned_evidence(record):
         sr.open_ledger_membership(**inputs, preview=True)
 
 
+def interrupted_draw(claim="confirmed"):
+    binding = dict(
+        group_uid="group",
+        sample_index=1,
+        group_size=8,
+        config_id="config",
+        scene_sha256="c" * 64,
+        policy_snapshot_sha256="d" * 64,
+    )
+    wire = json.dumps(dict(uncertain_requests=[])).encode()
+    wire_sha256 = sha256(wire).hexdigest()
+    draw = dict(
+        **binding,
+        episode_id="draw",
+        native_open_invoked=True,
+        wire_reference=dict(sha256=wire_sha256),
+        uncertain_requests=[],
+        model_turns=0,
+        generated_tokens=0,
+    )
+    outcome = json.dumps(draw).encode()
+    verified = dict(
+        group_uid="group",
+        episode_id="draw",
+        sample_index=1,
+        worker_claim=claim,
+        released=False,
+        rejected=False,
+        ledger=True,
+        wire_sha256=wire_sha256,
+        outcome_sha256=sha256(outcome).hexdigest(),
+    )
+    if claim == "verified_absent":
+        close = None
+        verified.update(close_sha256=None, deadline=10, observed=11)
+    else:
+        close = json.dumps(
+            dict(
+                **binding,
+                file_rpc_uid="draw",
+                native_close_completed=True,
+                native_final_grade=None,
+                unresolved_sessions=[],
+            )
+        ).encode()
+        verified.update(close_sha256=sha256(close).hexdigest())
+    return dict(outcome=outcome, wire=wire, close=close, verified=verified)
+
+
+def test_interrupted_draw_only_checks_agreement():
+    assert sr.compare_interrupted_draw(None, None, None, verified=None) is None
+    with pytest.raises(ValueError):
+        sr.compare_interrupted_draw(**interrupted_draw(), preview=1)
+    for claim, ledger in [
+        ("confirmed", True),
+        ("verified_absent", True),
+        ("verified_absent", False),
+    ]:
+        packet = interrupted_draw(claim)
+        packet["verified"]["ledger"] = ledger
+        original = deepcopy(packet)
+        assert sr.compare_interrupted_draw(**packet, preview=True) == {
+            "consistent": True
+        }
+        assert packet == original
+
+
+@pytest.mark.parametrize("claim", ["confirmed", "verified_absent"])
+@pytest.mark.parametrize(
+    "field", ["worker_claim", "released", "rejected", "ledger", "close_sha256"]
+)
+def test_missing_observations_never_prove_no_claim(claim, field):
+    packet = interrupted_draw(claim)
+    del packet["verified"][field]
+    with pytest.raises(ValueError):
+        sr.compare_interrupted_draw(**packet, preview=True)
+
+
+@pytest.mark.parametrize("claim", ["confirmed", "verified_absent"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(released=True),
+        dict(rejected=True),
+        dict(ledger=0),
+        dict(episode_id="other"),
+        dict(group_uid="other"),
+        dict(sample_index=True),
+        dict(sample_index=2),
+        dict(worker_claim="unknown"),
+        dict(wire_sha256="a" * 64),
+        dict(outcome_sha256="b" * 64),
+        dict(close_sha256="e" * 64),
+    ],
+)
+def test_interrupted_draw_rejects_unmatched_evidence(claim, change):
+    packet = interrupted_draw(claim)
+    packet["verified"].update(change)
+    with pytest.raises(ValueError):
+        sr.compare_interrupted_draw(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "part,change",
+    [
+        ("outcome", dict(group_size=4)),
+        ("outcome", dict(rejected=True)),
+        ("outcome", dict(status=None)),
+        ("outcome", dict(native_reward=0)),
+        ("outcome", dict(native_close_completed=None)),
+        ("outcome", dict(native_close_reference=None)),
+        ("outcome", dict(native_open_invoked=False)),
+        ("outcome", dict(uncertain_requests=["pending"])),
+        ("outcome", dict(wire_reference={"sha256": "a" * 64})),
+        ("wire", dict(uncertain_requests=["pending"])),
+        ("close", dict(file_rpc_uid="other")),
+        ("close", dict(group_uid="other")),
+        ("close", dict(sample_index=True)),
+        ("close", dict(policy_snapshot_sha256="e" * 64)),
+        ("close", dict(native_close_completed=False)),
+        ("close", dict(native_final_grade=0)),
+        ("close", dict(unresolved_sessions=["pending"])),
+        ("close", dict(native_slot_released=True)),
+        ("close", dict(released=True)),
+        ("close", dict(rejected=True)),
+    ],
+)
+def test_interrupted_draw_rejects_conflicts_even_with_matching_hashes(part, change):
+    packet = interrupted_draw()
+    packet[part] = json.dumps({**json.loads(packet[part]), **change}).encode()
+    packet["verified"][part + "_sha256"] = sha256(packet[part]).hexdigest()
+    if part == "wire":
+        draw = json.loads(packet["outcome"])
+        draw["wire_reference"]["sha256"] = packet["verified"]["wire_sha256"]
+        packet["outcome"] = json.dumps(draw).encode()
+        packet["verified"]["outcome_sha256"] = sha256(packet["outcome"]).hexdigest()
+    with pytest.raises(ValueError):
+        sr.compare_interrupted_draw(**packet, preview=True)
+
+
+@pytest.mark.parametrize("change", ["ledger", "close", "duplicate", "grade"])
+def test_claimed_draw_needs_one_unambiguous_ungraded_close(change):
+    packet = interrupted_draw()
+    if change == "ledger":
+        packet["verified"]["ledger"] = False
+    elif change == "close":
+        packet["close"] = packet["verified"]["close_sha256"] = None
+    else:
+        receipt = json.loads(packet["close"])
+        if change == "grade":
+            del receipt["native_final_grade"]
+        raw = json.dumps(receipt).encode()
+        if change == "duplicate":
+            raw = b'{"native_final_grade":1,' + raw[1:]
+        packet["close"] = raw
+        packet["verified"]["close_sha256"] = sha256(raw).hexdigest()
+    with pytest.raises(ValueError):
+        sr.compare_interrupted_draw(**packet, preview=True)
+
+
+@pytest.mark.parametrize(
+    "change", ["close", "deadline", "observed", "model_turns", "generated_tokens"]
+)
+def test_verified_absence_still_needs_consistent_independent_facts(change):
+    packet = interrupted_draw("verified_absent")
+    if change == "close":
+        packet["close"] = interrupted_draw()["close"]
+    elif change in ("deadline", "observed"):
+        packet["verified"][change] = 11 if change == "deadline" else 9
+    else:
+        raw = json.dumps({**json.loads(packet["outcome"]), change: 1}).encode()
+        packet["outcome"] = raw
+        packet["verified"]["outcome_sha256"] = sha256(raw).hexdigest()
+    with pytest.raises(ValueError):
+        sr.compare_interrupted_draw(**packet, preview=True)
+
+
 def test_settlement_preview_keeps_ungraded_draws():
     before, after, options = settlement_example()
     saved = deepcopy((before, after, options))

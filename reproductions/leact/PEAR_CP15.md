@@ -236,6 +236,16 @@ For exceptions, supply `evidence` as an independently verified list of records w
 
 The default returns `None`. The preview reports counts only. Verify individual assignments, worker claims and closure separately. Settlement and success rates remain unchanged.
 
+### Comparing saved evidence for an interrupted draw
+
+Use `tracking.pear_training_sr.compare_interrupted_draw(outcome, wire, close, verified=facts, preview=True)` with the original JSON bytes for a partial outcome from an eight-draw group, its model requests and any close. See `interrupted_draw()` in `tests/unit/test_pear_training_sr.py` for both cases.
+
+Authenticate each observation independently. Supply the group, episode and sample index, trusted SHA-256 digests and open ledger membership. Set `released` and `rejected` to `False` only after verifying that neither event occurred. A `confirmed` worker claim requires a matching ledger entry and a completed close with an explicit null grade and no unresolved sessions.
+
+Use `worker_claim="verified_absent"` only with independent proof that no worker claimed the draw. Supply the deadline and a later observation time, both in the same units. Pass `None` for the close and its digest. The draw must have zero model turns and generated tokens. Either ledger value is possible. Missing records or elapsed time alone cannot establish absence.
+
+The default returns `None`. A successful preview returns only `{"consistent": True}`. It cannot establish what happened at a worker, settle a draw or authorize a release. Grades, success rates and group eligibility stay unchanged.
+
 ### Finishing outstanding groups without replacement
 
 Use `tracking.pear_training_sr.settlement(before, after, rejection=record, prior_episode_ids=ids, prior_ids_sha256=digest, preview=True)` for the case where every pending group finishes in dispatch order and one draw has an unresolved request. Authenticate the two captures, assignments, prior IDs and digest as above. Independently verify the native close and rejection evidence. Supply the rejected draw’s `group_uid`, `episode_id`, `sample_index`, `uncertain_requests`, `filter_disposition` and `finish_disposition` in `record`. See `settlement_example()` in `tests/unit/test_pear_training_sr.py` for synthetic inputs.
