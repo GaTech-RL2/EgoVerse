@@ -409,3 +409,51 @@ def collection_activity(
         released_episodes=row["released_episodes"],
         release_rejections=row["release_rejections"],
     )
+
+
+def unfinished_draw_status(draws, *, preview=False):
+    """Describe a saved eight-draw group in sample order without grading it."""
+    need(type(preview) is bool, "literal preview flag required")
+    if not preview:
+        return None
+    need(
+        type(draws) in (tuple, list) and len(draws) == 8, "expected eight draw records"
+    )
+    labels = []
+    for draw in draws:
+        if draw is None:
+            labels.append("unopened")
+            continue
+        need(
+            type(draw) is dict and type(draw.get("opened")) is bool,
+            "missing open status",
+        )
+        if not draw["opened"]:
+            labels.append("unopened")
+            continue
+        need(
+            type(draw.get("released")) is bool
+            and type(draw.get("rejected")) is bool
+            and "row" in draw
+            and (draw["row"] is None or type(draw["row"]) is dict),
+            "incomplete draw observation",
+        )
+        row = draw["row"]
+        if row and draw["released"]:
+            reward = row.get("native_reward")
+            need(
+                "native_reward" in row
+                and (
+                    reward is None
+                    or (type(reward) in (float, int) and reward in (0, 1))
+                ),
+                "missing or invalid native reward",
+            )
+            labels.append(str(reward))
+        elif draw["rejected"]:
+            labels.append("reject")
+        elif row:
+            labels.append("w/o release")
+        else:
+            labels.append("pending")
+    return tuple(labels)

@@ -1287,3 +1287,92 @@ def test_collection_activity_checks_capacity_even_when_some_slots_are_free():
     packet["expected"]["group_limit"] = 4
     with pytest.raises(ValueError, match="group limit"):
         metrics.collection_activity(**packet, preview=True)
+
+
+def unfinished_draws():
+    return [
+        None,
+        dict(opened=False),
+        dict(opened=True, released=False, rejected=False, row=None),
+        dict(opened=True, released=False, rejected=True, row=None),
+        dict(opened=True, released=False, rejected=False, row=dict(native_reward=1)),
+        dict(opened=True, released=True, rejected=False, row=dict(native_reward=0)),
+        dict(opened=True, released=True, rejected=False, row=dict(native_reward=1)),
+        dict(opened=True, released=True, rejected=False, row=dict(native_reward=None)),
+    ]
+
+
+def test_unfinished_draw_status_is_optional_and_preserves_order():
+    draws = unfinished_draws()
+    saved = deepcopy(draws)
+    assert metrics.unfinished_draw_status(None) is None
+    with pytest.raises(ValueError, match="preview"):
+        metrics.unfinished_draw_status(draws, preview=1)
+    labels = (
+        "unopened",
+        "unopened",
+        "pending",
+        "reject",
+        "w/o release",
+        "0",
+        "1",
+        "None",
+    )
+    assert metrics.unfinished_draw_status(draws, preview=True) == labels
+    assert (
+        metrics.unfinished_draw_status(tuple(draws[::-1]), preview=True) == labels[::-1]
+    )
+    assert draws == saved
+
+
+@pytest.mark.parametrize(
+    "opened, released, rejected, expected",
+    [
+        (False, True, True, "unopened"),
+        (True, False, True, "reject"),
+        (True, False, False, "w/o release"),
+        (True, True, True, "1.0"),
+    ],
+)
+def test_unfinished_draw_status_only_shows_a_released_reward(
+    opened, released, rejected, expected
+):
+    draws = unfinished_draws()
+    draws[0] = dict(
+        opened=opened, released=released, rejected=rejected, row=dict(native_reward=1.0)
+    )
+    assert metrics.unfinished_draw_status(draws, preview=True)[0] == expected
+
+
+@pytest.mark.parametrize("field", ["opened", "released", "rejected", "row"])
+def test_unfinished_draw_status_requires_explicit_evidence(field):
+    draws = unfinished_draws()
+    del draws[4][field]
+    with pytest.raises(ValueError):
+        metrics.unfinished_draw_status(draws, preview=True)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"opened": 1},
+        {"released": 0},
+        {"rejected": None},
+        {"row": []},
+        {"row": {"other": 0}},
+        {"row": {"native_reward": True}},
+        {"row": {"native_reward": 0.5}},
+        {"row": {"native_reward": float("nan")}},
+    ],
+)
+def test_unfinished_draw_status_rejects_malformed_observations(bad):
+    draws = unfinished_draws()
+    draws[6].update(bad)
+    with pytest.raises(ValueError):
+        metrics.unfinished_draw_status(draws, preview=True)
+
+
+@pytest.mark.parametrize("count", [0, 7, 9])
+def test_unfinished_draw_status_needs_the_entire_group(count):
+    with pytest.raises(ValueError, match="eight"):
+        metrics.unfinished_draw_status([None] * count, preview=True)

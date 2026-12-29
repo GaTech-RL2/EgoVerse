@@ -188,6 +188,14 @@ Use opaque identifiers for the suite, attempt, owner, child and each worker gene
 
 Keep the worker episode counts, durable releases and rejected releases separate. A worker can finish a draw while its group is still open. Only native grades from closed groups contribute to the success count and denominator. Free slots do not establish group completion or permission to dispatch more work. This preview reports counts only.
 
+### Inspecting an unfinished group
+
+Use `tracking.pear_collection_metrics.unfinished_draw_status(draws, preview=True)` to inspect eight saved draw records in sample order. The default returns `None`. Authenticate the group, order and observations separately. See `unfinished_draws()` in `tests/unit/test_pear_snapshot.py` for a synthetic example.
+
+Use `None` or `opened=False` for a draw without an observed open. For each open draw, supply Boolean `opened`, `released` and `rejected` flags and a `row` mapping or `None`. The tuple contains one label per position. An unopened draw reads `unopened`. A released row shows the binary `native_reward` as text, or `"None"` for an explicit missing grade. Otherwise a rejection reads `reject`, a row awaiting release reads `w/o release` and an open draw without a row reads `pending`.
+
+These labels describe one observation. They leave group eligibility and success rates unchanged and cannot establish completion.
+
 ### Comparing selected groups with a cohort
 
 A matching count can hide a substituted group. Pass an independently authenticated cohort and the same inputs used by `collection` to `tracking.pear_collection_metrics.cohort_membership(cohort=cohort, preview=True, **inputs)`. The comparison requires every collection group to be complete and the cohort to list each selected group exactly once under the same policy. Group order may differ.
