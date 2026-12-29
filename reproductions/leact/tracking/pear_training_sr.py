@@ -458,6 +458,67 @@ def _assignment(group):
     return original
 
 
+def open_ledger_membership(
+    episode_ids,
+    earlier,
+    later,
+    *,
+    expected_counts,
+    evidence=(),
+    evidence_sha256=None,
+    preview=False,
+):
+    """Compare two authenticated open ledgers against the original draw IDs."""
+    need(type(preview) is bool, "literal preview flag")
+    if not preview:
+        return None
+
+    def roster(values):
+        need(
+            isinstance(values, (list, tuple))
+            and all(type(uid) is str and uid.strip() for uid in values)
+            and len(set(values)) == len(values),
+            "invalid or repeated episode ID",
+        )
+        return set(values)
+
+    draws, first, second = map(roster, (episode_ids, earlier, later))
+    need(
+        draws
+        and isinstance(expected_counts, (list, tuple))
+        and all(type(n) is int for n in expected_counts)
+        and tuple(expected_counts) == (len(first), len(second))
+        and first.isdisjoint(second),
+        "empty roster, changed ledger sizes or overlapping opens",
+    )
+    need(
+        isinstance(evidence, (list, tuple))
+        and all(
+            isinstance(row, dict)
+            and row.keys() == {"episode_id", "ledger"}
+            and type(row["ledger"]) is bool
+            for row in evidence
+        ),
+        "invalid ledger evidence",
+    )
+    observed = roster([row["episode_id"] for row in evidence])
+    if evidence or evidence_sha256 is not None:
+        encoded = json.dumps(evidence, sort_keys=True).encode()
+        need(
+            sha256(encoded).hexdigest() == evidence_sha256, "unverified ledger evidence"
+        )
+
+    # An unclaimed draw can still have an open record.
+    absent = {row["episode_id"] for row in evidence if not row["ledger"]}
+    need(
+        observed <= draws and first | second == draws - absent,
+        "unknown, missing or contradictory open",
+    )
+    return dict(
+        draws=len(draws), earlier=len(first), later=len(second), absent=len(absent)
+    )
+
+
 def settlement(
     before,
     after,

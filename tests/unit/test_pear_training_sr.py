@@ -392,6 +392,82 @@ def settlement_example():
     )
 
 
+def open_ledgers():
+    evidence = [
+        {"episode_id": "registered", "ledger": True},
+        {"episode_id": "absent", "ledger": False},
+    ]
+    return dict(
+        episode_ids=["old", "registered", "new", "absent"],
+        earlier=["old"],
+        later=["new", "registered"],
+        expected_counts=(1, 2),
+        evidence=evidence,
+        evidence_sha256=sha256(
+            json.dumps(evidence, sort_keys=True).encode()
+        ).hexdigest(),
+    )
+
+
+def test_open_ledger_membership_requires_independent_evidence_for_missing_ids():
+    assert sr.open_ledger_membership(None, None, None, expected_counts=None) is None
+    inputs = open_ledgers()
+    saved = deepcopy(inputs)
+    assert sr.open_ledger_membership(**inputs, preview=True) == dict(
+        draws=4, earlier=1, later=2, absent=1
+    )
+    assert inputs == saved
+    assert sr.open_ledger_membership(
+        ["b", "a"], ["a"], ["b"], expected_counts=(1, 1), preview=True
+    ) == dict(draws=2, earlier=1, later=1, absent=0)
+    with pytest.raises(ValueError):
+        sr.open_ledger_membership(**inputs, preview=1)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(episode_ids=["old", "new", "registered", "absent", "old"]),
+        dict(episode_ids=["old", "new", "registered", "unknown"]),
+        dict(earlier=["old", "old"], expected_counts=(2, 2)),
+        dict(later=["new", "new"]),
+        dict(later=["old", "registered"]),
+        dict(later=["new", "unknown"]),
+        dict(later=["new", "absent"]),
+        dict(later=["new", " "]),
+        dict(expected_counts=(2, 1)),
+        dict(expected_counts=(True, 2)),
+        dict(evidence=(), evidence_sha256=None),
+        dict(evidence_sha256=None),
+        dict(evidence_sha256="0" * 64),
+    ],
+)
+def test_open_ledger_membership_rejects_drift(change):
+    with pytest.raises(ValueError):
+        sr.open_ledger_membership(**(open_ledgers() | change), preview=True)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"episode_id": "absent", "ledger": False},
+        {"episode_id": "registered", "ledger": False},
+        {"episode_id": "unknown", "ledger": False},
+        {"episode_id": "unknown", "ledger": True},
+        {"episode_id": "old", "ledger": False},
+        {"episode_id": "old", "ledger": 1},
+        {"episode_id": "old"},
+    ],
+)
+def test_open_ledger_membership_rechecks_even_pinned_evidence(record):
+    inputs = open_ledgers()
+    inputs["evidence"].append(record)
+    encoded = json.dumps(inputs["evidence"], sort_keys=True).encode()
+    inputs["evidence_sha256"] = sha256(encoded).hexdigest()
+    with pytest.raises(ValueError):
+        sr.open_ledger_membership(**inputs, preview=True)
+
+
 def test_settlement_preview_keeps_ungraded_draws():
     before, after, options = settlement_example()
     saved = deepcopy((before, after, options))

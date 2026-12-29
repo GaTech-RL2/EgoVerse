@@ -228,6 +228,14 @@ Compare LIBERO and reasoning separately. Compare all graded training draws with 
 
 The event prefix and unrelated groups must stay intact. The eight new native draws must be distinct from one another, the baseline and earlier policies. The result contains counts and a success rate for this group only. It cannot establish cohort readiness or a policy-wide rate. Use the single-capture report for other outcomes.
 
+### Comparing two open ledgers
+
+Use `tracking.pear_training_sr.open_ledger_membership(episode_ids, earlier, later, expected_counts=(first_count, second_count), preview=True)` with an authenticated draw roster, the two lists of episode IDs with open records, and independently checked ledger sizes. Each ID must appear once across the two ledgers unless separate evidence confirms its absence. A draw can have an open record even when no worker claimed it.
+
+For exceptions, supply `evidence` as an independently verified list of records with exactly `episode_id` and a boolean `ledger` indicating whether an open record exists. Supply the trusted SHA-256 digest of `json.dumps(evidence, sort_keys=True).encode()` as `evidence_sha256`. Only an explicit `False` accounts for a missing ID. See `open_ledgers()` in `tests/unit/test_pear_training_sr.py`.
+
+The default returns `None`. The preview reports counts only. Verify individual assignments, worker claims and closure separately. Settlement and success rates remain unchanged.
+
 ### Finishing outstanding groups without replacement
 
 Use `tracking.pear_training_sr.settlement(before, after, rejection=record, prior_episode_ids=ids, prior_ids_sha256=digest, preview=True)` for the case where every pending group finishes in dispatch order and one draw has an unresolved request. Authenticate the two captures, assignments, prior IDs and digest as above. Independently verify the native close and rejection evidence. Supply the rejected draw’s `group_uid`, `episode_id`, `sample_index`, `uncertain_requests`, `filter_disposition` and `finish_disposition` in `record`. See `settlement_example()` in `tests/unit/test_pear_training_sr.py` for synthetic inputs.
